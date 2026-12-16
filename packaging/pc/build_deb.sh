@@ -16,7 +16,8 @@ SYMBIOLINK_DIR="${SYMBIOLINK_DIR:-}"
 if [ -z "$SYMBIOLINK_DIR" ]; then
     for cand in \
         "/home/aqif/.local/share/pipx/venvs/symbiolink/lib/python3.12/site-packages/symbiolink" \
-        "$HOME/.local/share/pipx/venvs/symbiolink/lib/python3.12/site-packages/symbiolink"; do
+        "$HOME/.local/share/pipx/venvs/symbiolink/lib/python3.12/site-packages/symbiolink" \
+        "/usr/share/pybrowser/symbiolink"; do
         if [ -d "$cand" ]; then
             SYMBIOLINK_DIR="$cand"
             break

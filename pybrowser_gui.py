@@ -730,22 +730,24 @@ class PyBrowserGuiWindow(Gtk.Window):
                 GLib.idle_add(self._set_conn_status, "Proxy failed")
                 return
 
-            # Ensure full SymbioLink app (forward capability) is active on phone
-            caps = subprocess.run([symdb, "-s", spec, "caps"], capture_output=True, text=True, timeout=15)
-            caps_out = (caps.stdout or "") + (caps.stderr or "")
-            if caps.returncode != 0 and "unpaired" in caps_out.lower():
-                self.log(f"Device {spec} is not paired. Click 'Pair Device' first.")
-                GLib.idle_add(self._set_conn_status, "Pairing needed")
-                return
+            # Over USB, ensure full SymbioLink app (forward capability) is active.
+            # Over Bluetooth/Wi-Fi, skip extra caps/daemon loops to avoid rapid RFCOMM reconnects.
+            if spec.startswith(("usb", "usblib")):
+                caps = subprocess.run([symdb, "-s", spec, "caps"], capture_output=True, text=True, timeout=15)
+                caps_out = (caps.stdout or "") + (caps.stderr or "")
+                if caps.returncode != 0 and "not paired" in caps_out.lower():
+                    self.log(f"Device {spec} is not paired. Click 'Pair Device' first.")
+                    GLib.idle_add(self._set_conn_status, "Pairing needed")
+                    return
 
-            if '"forward"' not in caps_out:
-                self.log("Ensuring full SymbioLink app is running on phone (daemon app)...")
-                subprocess.run([symdb, "-s", spec, "daemon", "app"], capture_output=True, text=True, timeout=20)
-                for _ in range(8):
-                    time.sleep(2)
-                    c2 = subprocess.run([symdb, "-s", spec, "caps"], capture_output=True, text=True, timeout=10)
-                    if '"forward"' in (c2.stdout or ""):
-                        break
+                if '"forward"' not in caps_out:
+                    self.log("Ensuring full SymbioLink app is running on phone (daemon app)...")
+                    subprocess.run([symdb, "-s", spec, "daemon", "app"], capture_output=True, text=True, timeout=20)
+                    for _ in range(8):
+                        time.sleep(2)
+                        c2 = subprocess.run([symdb, "-s", spec, "caps"], capture_output=True, text=True, timeout=10)
+                        if '"forward"' in (c2.stdout or ""):
+                            break
 
             self.log(f"Starting reverse tunnel: phone 127.0.0.1:8080 -> PC 127.0.0.1:8081 ({spec})")
             proc = subprocess.Popen(
@@ -804,8 +806,73 @@ class PyBrowserGuiWindow(Gtk.Window):
 
     def on_pair_device(self, _widget):
         spec = self.entry_target.get_text().strip()
-        if spec:
+        if not spec:
+            return
+        if spec.startswith(("usb", "usblib")):
             self._run_symdb_oneshot("Pair", ["-s", spec, "pair"])
+            return
+
+        symdb = find_symdb_cmd()
+        if not symdb:
+            self.log("symdb executable not found.")
+            return
+
+        def worker():
+            self.log(f"Starting pairing with {spec}...")
+            proc = subprocess.Popen(
+                [symdb, "-s", spec, "pair"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            prompted = False
+            while True:
+                line = proc.stdout.readline()
+                if not line:
+                    break
+                msg = line.rstrip()
+                self.log(f"[pair] {msg}")
+                if not prompted and ("6-digit code" in msg.lower() or "type the" in msg.lower()):
+                    prompted = True
+                    ev = threading.Event()
+                    box_holder = [None]
+
+                    def _ask_pin():
+                        dlg = Gtk.MessageDialog(
+                            transient_for=self,
+                            flags=0,
+                            message_type=Gtk.MessageType.QUESTION,
+                            buttons=Gtk.ButtonsType.OK_CANCEL,
+                            text="SymbioLink Pairing Code",
+                        )
+                        dlg.format_secondary_text(
+                            "Enter the 6-digit pairing code shown on your Nokia phone:"
+                        )
+                        entry = Gtk.Entry()
+                        entry.set_activates_default(True)
+                        dlg.set_default_response(Gtk.ResponseType.OK)
+                        dlg.get_content_area().pack_end(entry, False, False, 6)
+                        dlg.show_all()
+                        resp = dlg.run()
+                        box_holder[0] = entry.get_text().strip() if resp == Gtk.ResponseType.OK else ""
+                        dlg.destroy()
+                        ev.set()
+                        return False
+
+                    GLib.idle_add(_ask_pin)
+                    ev.wait(125)
+                    pin = box_holder[0] or ""
+                    try:
+                        proc.stdin.write(pin + "\n")
+                        proc.stdin.flush()
+                    except OSError:
+                        pass
+            rc = proc.wait()
+            self.log(f"Pair exited (code {rc})")
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def on_launch_pybrowser(self, _widget):
         spec = self.entry_target.get_text().strip()

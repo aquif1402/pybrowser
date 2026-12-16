@@ -205,37 +205,50 @@ if ! port_open "127.0.0.1" "$PROXY_PORT"; then
     fi
 fi
 
-# 3. Pick phone target (default USB if present)
+# 3. Pick phone target (default USB if present, else Bluetooth/Wi-Fi)
 if [ -z "$SERIAL" ]; then
     DEV_LINE=$("$SYMDB" devices 2>/dev/null | awk '/^\s*usb:/ {print $1; exit}' || true)
     if [ -n "$DEV_LINE" ]; then
         SERIAL="$DEV_LINE"
     else
         DEV_LINE=$("$SYMDB" devices 2>/dev/null | awk 'NR>1 && $1 !~ /^no$/ {print $1; exit}' || true)
+        if [ -z "$DEV_LINE" ]; then
+            DEV_LINE=$("$SYMDB" devices --bt 2>/dev/null | awk '/^\s*bt:/ && !/no SymbioLink/ {print $1; exit}' || true)
+        fi
         SERIAL="$DEV_LINE"
     fi
 fi
 
 if [ -z "$SERIAL" ]; then
-    echo "No SymbioLink phone detected. Plug USB (PC Suite mode) or start SymbioLink on phone." >&2
+    echo "No SymbioLink phone detected. Plug USB (PC Suite mode) or enable Bluetooth in SymbioLink." >&2
     exit 1
 fi
 echo "Target phone: $SERIAL"
 
-# 4. Ensure full SymbioLink app (not just boot symbiolinkd daemon) is active for port forwarding
-CAPS_OUT=$("$SYMDB" -s "$SERIAL" caps 2>/dev/null || true)
-if ! printf '%s' "$CAPS_OUT" | grep -q '"forward"'; then
-    echo "Boot daemon only detected; starting full SymbioLink app on phone..."
-    "$SYMDB" -s "$SERIAL" daemon app || true
-    echo "Waiting for SymbioLink app to initialize..."
-    for _i in 1 2 3 4 5 6 7 8; do
-        sleep 2
-        CAPS_OUT=$("$SYMDB" -s "$SERIAL" caps 2>/dev/null || true)
-        if printf '%s' "$CAPS_OUT" | grep -q '"forward"'; then
-            break
+# 4. Over USB, ensure full SymbioLink app (not just boot symbiolinkd daemon) is active.
+#    Over Bluetooth/Wi-Fi, skip extra caps/daemon probes so RFCOMM doesn't cycle connect/disconnect.
+case "$SERIAL" in
+    usb|usb:*|usblib|usblib:*)
+        CAPS_OUT=$("$SYMDB" -s "$SERIAL" caps 2>&1 || true)
+        if printf '%s' "$CAPS_OUT" | grep -qi "not paired"; then
+            echo "$CAPS_OUT" >&2
+            echo "Run: $SYMDB -s \"$SERIAL\" pair" >&2
+            exit 1
         fi
-    done
-fi
+        if ! printf '%s' "$CAPS_OUT" | grep -q '"forward"'; then
+            echo "Boot daemon only detected; starting full SymbioLink app on phone..."
+            "$SYMDB" -s "$SERIAL" daemon app || true
+            echo "Waiting for SymbioLink app to initialize..."
+            for _i in 1 2 3 4 5 6 7 8; do
+                sleep 2
+                CAPS_OUT=$("$SYMDB" -s "$SERIAL" caps 2>&1 || true)
+                if printf '%s' "$CAPS_OUT" | grep -q '"forward"'; then
+                    break
+                fi
+            done
+        fi
+        ;;
+esac
 
 cleanup_fg() {
     if [ -n "$STARTED_PROXY_PID" ] && kill -0 "$STARTED_PROXY_PID" 2>/dev/null; then
