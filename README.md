@@ -44,7 +44,8 @@ Nokia 5233 (PyBrowser on PyS60 2.0.0 / 1.4.5)
 - `reverse_tether.sh` — Ubuntu helper script (`pybrowser-tether`) to verify WebOne, start `symbian_proxy.py`, launch SymbioLink app on phone, and open `symdb reverse`
 - `packaging/phone/build_sis.py` — Pure-Python Symbian 9 SIS builder creating standalone `PyBrowser.sis` (`0xe1234b01`) and one-file `PyBrowser_Mega.sis` (`PyBrowser` + `PyS60 2.0.0` + `PyS60 1.4.5` + `SymbioLink`)
 - `packaging/pc/build_deb.sh`, `packaging/pc/install-pc.sh`, `packaging/pc/pybrowser-proxy.service` — Single-package Ubuntu/Debian builder (`dist/pybrowser-tether_1.0.0_all.deb`) and installer
-- `docs/Symbian_Reverse_Proxy_Guide.md` — Complete replication guide, blockers encountered on Nokia 5233, and exact bypasses
+- `docs/Wunderland_User_Guide.md` — First-time end-user walkthrough for S60v3 / S60v5 (Wunderland Store release)
+- `docs/Symbian_Reverse_Proxy_Guide.md` — Complete technical replication guide, blockers encountered on Nokia 5233, and exact bypasses
 - `docs/PyBrowser_Guide.md` — Internal architecture, controls, and known limitations
 
 ---
