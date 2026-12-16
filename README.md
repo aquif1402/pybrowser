@@ -38,9 +38,11 @@ Nokia 5233 (PyBrowser on PyS60 2.0.0 / 1.4.5)
 
 ## Repository Files
 
-- `pybrowser.py` — PyS60 browser & multithreaded download client (install to `E:\data\python\pybrowser.py` on phone)
+- `pybrowser.py` — PyS60 browser & multithreaded download client (bundled into `PyBrowser.sis` or pushed to `E:\data\python\pybrowser.py`)
 - `symbian_proxy.py` — PC wrapper proxy & `ffmpeg` media transcoder (`127.0.0.1:8081` → WebOne)
-- `reverse_tether.sh` — Ubuntu helper script to verify WebOne, start `symbian_proxy.py`, launch SymbioLink app on phone, and open `symdb reverse`
+- `reverse_tether.sh` — Ubuntu helper script (`pybrowser-tether`) to verify WebOne, start `symbian_proxy.py`, launch SymbioLink app on phone, and open `symdb reverse`
+- `packaging/phone/build_sis.py` — Pure-Python Symbian 9 SIS builder creating standalone `PyBrowser.sis` (`0xe1234b01`) and one-file `PyBrowser_Mega.sis` (`PyBrowser` + `PyS60 2.0.0` + `PyS60 1.4.5` + `SymbioLink`)
+- `packaging/pc/build_deb.sh`, `packaging/pc/install-pc.sh`, `packaging/pc/pybrowser-proxy.service` — Single-package Ubuntu/Debian builder (`dist/pybrowser-tether_1.0.0_all.deb`) and installer
 - `docs/Symbian_Reverse_Proxy_Guide.md` — Complete replication guide, blockers encountered on Nokia 5233, and exact bypasses
 - `docs/PyBrowser_Guide.md` — Internal architecture, controls, and known limitations
 
@@ -48,17 +50,22 @@ Nokia 5233 (PyBrowser on PyS60 2.0.0 / 1.4.5)
 
 ## Quick Start
 
-### 1. PC Setup (Ubuntu / Linux)
-- Install **SymbioLink** (`pipx install symbiolink && symdb setup-udev --install`)
-- Install **WebOne** (`0.19.0`, configured with `Port=8080`, `SslEnable=yes`, `AllowNonHttpsCONNECT=true`) and **`ffmpeg`**
-- Install **PyS60** (`1.4.5` for SymbioLink, `2.0.0` recommended for `PyBrowser`) and **`SymbioLink.sis`** on your phone
-
-### 2. Deploy & Connect
+### 1. Single-Package PC Setup (Ubuntu / Debian)
 ```bash
-# Push browser to Nokia 5233
-symdb push pybrowser.py E:\\data\\python\\pybrowser.py
-
-# Start WebOne + symbian_proxy.py + USB reverse tunnel
-./reverse_tether.sh
+# Build & install single PC package (pybrowser-tether + symdb CLI + udev + systemd proxy)
+./packaging/phone/build_sis.py
+./packaging/pc/build_deb.sh
+sudo ./packaging/pc/install-pc.sh --webone-deb /path/to/webone.linux-amd64.deb
 ```
-On the phone, open **Python** (`PythonScriptShell`) and run **`e:pybrowser.py`**.
+*(Or manual setup: install `symbiolink`, `ffmpeg`, and `WebOne 0.19.0` with `Port=8080`, `SslEnable=yes`, `AllowNonHttpsCONNECT=true`.)*
+
+### 2. Single-File Phone Setup (`PyBrowser_Mega.sis`)
+Transfer `/usr/share/pybrowser/phone/PyBrowser_Mega.sis` (or `dist/PyBrowser_Mega.sis`) to the phone and install it once — it installs **PyS60 1.4.5**, **SymbioLink (`0xe7a3d601`)**, **PyS60 2.0.0 (`0x20022ee8`)**, and **PyBrowser (`0xe1234b01`)** as its own app icon.
+
+*(If SymbioLink is already installed & connected over USB, you can run `pybrowser-tether --install-phone E`.)*
+
+### 3. Connect & Browse
+```bash
+pybrowser-tether          # or ./reverse_tether.sh
+```
+Plug USB in **PC Suite** mode (or start **SymbioLink** on phone) and open **PyBrowser** directly from the phone menu!

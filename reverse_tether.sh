@@ -1,19 +1,22 @@
 #!/usr/bin/env bash
 # Reverse Tether Launcher for Nokia 5233 (SymbioLink -> symbian_proxy -> WebOne)
 # Usage:
-#   ~/reverse_tether.sh                 # Auto-detect USB phone & run in foreground (Ctrl+C stops)
-#   ~/reverse_tether.sh --bg            # Run in background
-#   ~/reverse_tether.sh -s bt:<PHONE_BT_MAC>   # Specify Bluetooth / USB / Wi-Fi target
-#   ~/reverse_tether.sh --status        # Show proxy & tunnel status
-#   ~/reverse_tether.sh --stop          # Stop background tunnel & helper proxy
+#   reverse_tether.sh                    # Auto-detect USB phone & run in foreground (Ctrl+C stops)
+#   reverse_tether.sh --bg               # Run in background
+#   reverse_tether.sh -s bt:<BT_MAC>     # Specify Bluetooth / USB / Wi-Fi target
+#   reverse_tether.sh --install-phone E  # Install PyBrowser_Mega.sis to phone drive (C or E)
+#   reverse_tether.sh --status           # Show proxy & tunnel status
+#   reverse_tether.sh --stop             # Stop background tunnel & helper proxy
 
 set -u
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-SYMDB="${SYMDB:-$(command -v symdb || echo "$HOME/.local/bin/symdb")}"
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+SYMDB="${SYMDB:-$(command -v symdb 2>/dev/null || echo "$HOME/.local/bin/symdb")}"
 if [ -z "${PROXY_SCRIPT:-}" ]; then
     if [ -f "$SCRIPT_DIR/symbian_proxy.py" ]; then
         PROXY_SCRIPT="$SCRIPT_DIR/symbian_proxy.py"
+    elif [ -f "/usr/share/pybrowser/symbian_proxy.py" ]; then
+        PROXY_SCRIPT="/usr/share/pybrowser/symbian_proxy.py"
     else
         PROXY_SCRIPT="$HOME/Downloads/symbian_proxy.py"
     fi
@@ -38,6 +41,7 @@ PROXY_LOG="$STATE_DIR/proxy.log"
 SERIAL=""
 RUN_BG=0
 ACTION="start"
+INSTALL_DRIVE="E"
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -49,6 +53,15 @@ while [ $# -gt 0 ]; do
             RUN_BG=1
             shift
             ;;
+        --install-phone)
+            ACTION="install_phone"
+            if [ $# -ge 2 ] && printf '%s' "$2" | grep -qiE '^[ce]$'; then
+                INSTALL_DRIVE="$(printf '%s' "$2" | tr 'ce' 'CE')"
+                shift 2
+            else
+                shift
+            fi
+            ;;
         --stop)
             ACTION="stop"
             shift
@@ -58,7 +71,7 @@ while [ $# -gt 0 ]; do
             shift
             ;;
         -h|--help)
-            sed -n '2,8p' "$0"
+            sed -n '2,9p' "$0"
             exit 0
             ;;
         *)
@@ -132,6 +145,28 @@ fi
 if [ "$ACTION" = "status" ]; then
     show_status
     exit 0
+fi
+
+if [ "$ACTION" = "install_phone" ]; then
+    [ -x "$SYMDB" ] || { echo "Error: symdb not found at $SYMDB" >&2; exit 1; }
+    SIS_FILE=""
+    for cand in \
+        "$SCRIPT_DIR/dist/PyBrowser_Mega.sis" \
+        "$SCRIPT_DIR/dist/PyBrowser.sis" \
+        "/usr/share/pybrowser/phone/PyBrowser_Mega.sis" \
+        "/usr/share/pybrowser/phone/PyBrowser.sis"; do
+        if [ -f "$cand" ]; then
+            SIS_FILE="$cand"
+            break
+        fi
+    done
+    [ -n "$SIS_FILE" ] || { echo "Error: No PyBrowser SIS package found." >&2; exit 1; }
+    echo "Installing $SIS_FILE to drive $INSTALL_DRIVE:..."
+    if [ -n "$SERIAL" ]; then
+        exec "$SYMDB" -s "$SERIAL" install --drive "$INSTALL_DRIVE" "$SIS_FILE"
+    else
+        exec "$SYMDB" install --drive "$INSTALL_DRIVE" "$SIS_FILE"
+    fi
 fi
 
 if [ ! -x "$SYMDB" ]; then

@@ -41,7 +41,29 @@ Symbian phones (especially S60v3/S60v5 devices without Wi-Fi or working cellular
 
 ## 2. Step-by-Step Replication Guide
 
-### Step 1: Prepare the Symbian Phone
+### Option A: Single-Package Install (Recommended)
+
+#### 1. PC Side (`pybrowser-tether_1.0.0_all.deb`)
+From this repository on Ubuntu/Debian:
+```bash
+./packaging/phone/build_sis.py
+./packaging/pc/build_deb.sh
+sudo ./packaging/pc/install-pc.sh --webone-deb /path/to/webone.linux-amd64.deb
+```
+This installs `pybrowser-proxy` (`symbian_proxy.py` as `pybrowser-proxy.service`), `pybrowser-tether` (`reverse_tether.sh`), vendored `symdb` (`symbiolink` CLI without PyQt dependency), `/lib/udev/rules.d/70-symbiolink.rules`, `dialout` group membership, and phone `.sis` files under `/usr/share/pybrowser/phone/`.
+
+#### 2. Phone Side (`PyBrowser_Mega.sis`)
+Copy `/usr/share/pybrowser/phone/PyBrowser_Mega.sis` (`dist/PyBrowser_Mega.sis`) to the phone and install it once. This single mega-`.sis` embeds and installs:
+- `PythonForS60_1_4_5_3rdEd.sis` (`0x2000b1a0`)
+- `SymbioLink.sis` (`0xe7a3d601`)
+- `Python_20-441756-mobiles24.sisx` (`0x20022ee8`)
+- `PyBrowser` standalone launcher app (`0xe1234b01`, with its own Applications icon running `pybrowser.py`)
+
+If `SymbioLink` is already installed on the phone, you can also run `pybrowser-tether --install-phone E`.
+
+### Option B: Manual Setup
+
+#### Step 1: Prepare the Symbian Phone
 1. **Allow high-capability / unsigned `.sis` packages (recommended):**
    - SymbioLink (`SwEvent`, `AllFiles`, `PowerMgmt`, `TrustedUI`) and high-capability PyS60 shells require either a **hacked Symbian phone** (e.g. ROMPatcher+ `InstallServer` patch) or **DevCert signing**.
 2. **Install Python for S60 (`PyS60`):**

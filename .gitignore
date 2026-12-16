@@ -9,3 +9,4 @@ pybrowser_history.txt
 pybrowser_settings.txt
 pybrowser_crash.log
 .cache/
+dist/
