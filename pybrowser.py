@@ -42,7 +42,9 @@ except ImportError:
 PROXY_HOST = "127.0.0.1"
 PROXY_PORT = 8080
 MAX_PAGE_BYTES = 393216
-MAX_DOWNLOAD_BYTES = 33554432
+MAX_DOWNLOAD_BYTES = 536870912
+MAX_AUTO_RESUME_RETRIES = 15
+MAX_PART_RETRIES = 8
 MAX_ITEMS = 900
 MAX_LINKS = 180
 MAX_AUTO_IMAGES = 10
@@ -1126,6 +1128,7 @@ class _DlPart:
         self.head_buf = ""
         self.hops = 0
         self.retries = 0
+        self.retry_at = 0.0
         self._conn_gen = 0
         self.nb_mode = parent.nb_mode
         self.err = ""
@@ -1149,10 +1152,12 @@ class _DlPart:
 
     def _fail(self, msg):
         self._close_io()
-        if self.retries < 1 and self.parent.state not in ("cancelled", "paused", "done", "error"):
+        if self.retries < MAX_PART_RETRIES and self.parent.state not in ("cancelled", "paused", "done", "error"):
             self.retries = self.retries + 1
             self.hops = 0
-            self._start_hop()
+            self.err = str(msg)
+            self.retry_at = time.time() + min(8.0, 1.5 * self.retries)
+            self.state = "retrying"
             return
         self.err = str(msg)
         self.state = "error"
@@ -1169,11 +1174,13 @@ class _DlPart:
         if self.state in ("done", "cancelled"):
             return
         self._conn_gen = self._conn_gen + 1
+        self.retry_at = 0.0
         self.state = "paused"
         self._close_io()
 
     def cancel(self):
         self._conn_gen = self._conn_gen + 1
+        self.retry_at = 0.0
         self.state = "cancelled"
         self._close_io()
 
@@ -1354,6 +1361,8 @@ class _DlPart:
         else:
             self.written = 0
             self.fh = open(self.path, "wb")
+        self.retries = 0
+        self.retry_at = 0.0
         self.state = "downloading"
         if rest:
             self._write_chunk(rest)
@@ -1447,6 +1456,8 @@ class BgDownload:
         self.mem_mode = 0
         self.mem_chunks = []
         self.max_mem = MAX_IMAGE_BYTES
+        self.auto_retries = 0
+        self.retry_at = 0.0
         self.err = ""
 
     def progress_str(self):
@@ -1476,6 +1487,12 @@ class BgDownload:
                     spd,
                 )
             return u"%s (%s)" % (to_unicode(_format_size(self.written), "utf-8"), spd)
+        if self.state == "retrying":
+            rem_s = max(0, int(self.retry_at - time.time()))
+            if self.clen:
+                pct = min(100, int((self.written * 100.0) / max(1, self.clen)))
+                return u"Retry %d/%d (%ds) %d%%" % (self.auto_retries, MAX_AUTO_RESUME_RETRIES, rem_s, pct)
+            return u"Retry %d/%d (%ds)" % (self.auto_retries, MAX_AUTO_RESUME_RETRIES, rem_s)
         if self.state == "done":
             return u"Done (%s)" % to_unicode(_format_size(self.written), "utf-8")
         if self.state == "cancelled":
@@ -1485,6 +1502,11 @@ class BgDownload:
     def short_badge(self):
         if self.state in ("connecting", "headers"):
             return u"DL%d:..." % self.id
+        if self.state == "retrying":
+            if self.clen:
+                pct = min(100, int((self.written * 100.0) / max(1, self.clen)))
+                return u"DL%d:R%d%%" % (self.id, pct)
+            return u"DL%d:Retry" % self.id
         if self.state == "downloading":
             if self.clen:
                 pct = min(100, int((self.written * 100.0) / max(1, self.clen)))
@@ -1523,17 +1545,25 @@ class BgDownload:
         self._close_io()
         self.speed_bps = 0.0
         self.err = str(msg)
+        if (not self.mem_mode and self.can_resume and self.written > 0
+                and self.auto_retries < MAX_AUTO_RESUME_RETRIES):
+            self.auto_retries = self.auto_retries + 1
+            self.retry_at = time.time() + min(10.0, 2.0 * self.auto_retries)
+            self.state = "retrying"
+            return
         self.state = "error"
 
     def _finish(self):
         self._close_io()
         self.speed_bps = 0.0
+        self.retry_at = 0.0
         self.state = "done"
 
     def pause(self):
-        if self.state not in ("connecting", "headers", "downloading"):
+        if self.state not in ("connecting", "headers", "downloading", "retrying"):
             return
         self._conn_gen = self._conn_gen + 1
+        self.retry_at = 0.0
         self.state = "paused"
         self.speed_bps = 0.0
         self.notified = 0
@@ -1542,8 +1572,11 @@ class BgDownload:
         self._close_io()
 
     def resume(self):
-        if self.state not in ("paused", "error", "cancelled", "queued"):
+        if self.state not in ("paused", "error", "cancelled", "queued", "retrying"):
             return
+        if self.state != "retrying":
+            self.auto_retries = 0
+        self.retry_at = 0.0
         self.hops = 0
         self.err = ""
         self.notified = 0
@@ -1585,6 +1618,7 @@ class BgDownload:
 
     def cancel(self):
         self._conn_gen = self._conn_gen + 1
+        self.retry_at = 0.0
         self.state = "cancelled"
         self.speed_bps = 0.0
         self.notified = 1
@@ -1727,17 +1761,19 @@ class BgDownload:
     def _sync_parts(self):
         if not self.parts or self.state != "downloading":
             return
+        now = time.time()
         tot = 0
         done_cnt = 0
         err_msg = ""
         for p in self.parts:
+            if p.state == "retrying" and now >= p.retry_at:
+                p.resume()
             tot = tot + p.written
             if p.state == "done":
                 done_cnt = done_cnt + 1
             elif p.state == "error" and not err_msg:
                 err_msg = p.err or ("Part #%d error" % (p.part_idx + 1))
         self.written = tot
-        now = time.time()
         dt = now - self._spd_t
         if dt >= 0.45:
             inst = (self.written - self._spd_bytes) * 1.0 / dt
@@ -1749,7 +1785,7 @@ class BgDownload:
             self._spd_bytes = self.written
         if err_msg:
             for p in self.parts:
-                if p.state in ("connecting", "headers", "downloading"):
+                if p.state in ("connecting", "headers", "downloading", "retrying"):
                     p.pause()
             self._fail(err_msg)
             return
@@ -1990,7 +2026,9 @@ class BgDownload:
         try:
             if isinstance(data, tuple) or data == "":
                 if self.state == "downloading":
-                    if self.written > 0 or self.clen == 0:
+                    if self.clen is not None and self.written < self.clen:
+                        self._fail("Short read %s/%s" % (_format_size(self.written), _format_size(self.clen)))
+                    elif self.written > 0 or self.clen == 0:
                         self._finish()
                     else:
                         self._fail("Empty response")
@@ -2656,6 +2694,10 @@ class PyBrowser:
                         border_c = 0x7c3aed
                         bar_c = 0x7c3aed
                         st_txt = u"Queued"
+                    elif dl.state == "retrying":
+                        border_c = 0xd97706
+                        bar_c = 0xf59e0b
+                        st_txt = u"Retry %d/%d" % (dl.auto_retries, MAX_AUTO_RESUME_RETRIES)
                     elif dl.state == "paused":
                         border_c = 0xd97706
                         bar_c = 0xf59e0b
@@ -2715,13 +2757,16 @@ class PyBrowser:
                         stat_u = stat_u + (u" [%dT]" % dl.mt_count)
                     elif dl.state == "queued":
                         stat_u = stat_u + u"  Queued"
+                    elif dl.state == "retrying":
+                        rem_s = max(0, int(dl.retry_at - time.time()))
+                        stat_u = stat_u + (u"  Retry %ds" % rem_s)
                     elif dl.state == "error" and dl.err:
                         stat_u = to_unicode(dl.err[:34], "utf-8")
                     img.text((12, cy + 48), stat_u, fill=0x374151, font=f_sm)
 
                     # Card buttons (row y = cy+52..cy+73)
                     mid_x = (w - 4) / 2
-                    if dl.state in ("connecting", "headers", "downloading", "queued"):
+                    if dl.state in ("connecting", "headers", "downloading", "queued", "retrying"):
                         b1_lbl, b1_fill = u"Pause", 0xd97706
                         b2_lbl, b2_fill = u"Cancel", 0xdc2626
                     elif dl.state == "paused":
@@ -2825,7 +2870,7 @@ class PyBrowser:
         dl = self.downloads[idx]
         mid_x = (self.canvas_w - 4) / 2
         if x < mid_x:
-            if dl.state in ("connecting", "headers", "downloading"):
+            if dl.state in ("connecting", "headers", "downloading", "retrying"):
                 dl.pause()
                 self._pump_download_queue()
                 self.draw_downloads_page()
@@ -2843,7 +2888,7 @@ class PyBrowser:
                 self._schedule_dl_ui()
                 self.draw_downloads_page()
         else:
-            if dl.state in ("connecting", "headers", "downloading", "paused", "queued"):
+            if dl.state in ("connecting", "headers", "downloading", "paused", "queued", "retrying"):
                 dl.cancel()
                 self._pump_download_queue()
             else:
@@ -3757,7 +3802,7 @@ class PyBrowser:
     def _active_dl_count(self):
         cnt = 0
         for dl in self.downloads:
-            if dl.state in ("connecting", "headers", "downloading"):
+            if dl.state in ("connecting", "headers", "downloading", "retrying"):
                 cnt = cnt + 1
         return cnt
 
@@ -3792,7 +3837,7 @@ class PyBrowser:
     def pause_all_downloads(self):
         cnt = 0
         for dl in self.downloads:
-            if dl.state in ("connecting", "headers", "downloading"):
+            if dl.state in ("connecting", "headers", "downloading", "retrying"):
                 dl.pause()
                 cnt = cnt + 1
             elif dl.state == "queued":
@@ -3828,7 +3873,7 @@ class PyBrowser:
     def clear_finished_downloads(self):
         kept = []
         for dl in self.downloads:
-            if dl.state in ("connecting", "headers", "downloading", "paused", "queued"):
+            if dl.state in ("connecting", "headers", "downloading", "paused", "queued", "retrying"):
                 kept.append(dl)
         self.downloads = kept
         if not self.hist_view:
@@ -3863,12 +3908,16 @@ class PyBrowser:
             notify_done = []
             notify_err = []
             for dl in self.downloads:
-                if dl.nb_mode and dl.state in ("connecting", "headers", "downloading"):
+                if dl.state == "retrying" and now >= dl.retry_at:
+                    dl.resume()
+                elif dl.nb_mode and dl.state in ("connecting", "headers", "downloading"):
                     dl.poll_step()
-                if dl.state in ("connecting", "headers", "downloading"):
+                elif dl.parts and dl.state == "downloading":
+                    dl._sync_parts()
+                if dl.state in ("connecting", "headers", "downloading", "retrying"):
                     dl.update_speed_idle(now)
                     active = active + 1
-                    if dl.nb_mode:
+                    if dl.nb_mode and dl.state != "retrying":
                         has_nb = 1
                 elif dl.state == "done" and not dl.notified:
                     dl.notified = 1

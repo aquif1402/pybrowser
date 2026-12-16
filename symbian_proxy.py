@@ -227,20 +227,26 @@ def _handle_nokia_media(conn, req_target, head_raw=b""):
             pass
 
 
-def _relay(src, dst):
+def _relay(src, dst, stop_evt=None, shutdown_on_eof=True):
     try:
         while True:
-            blk = src.recv(16384)
+            if stop_evt is not None and stop_evt.is_set():
+                break
+            try:
+                blk = src.recv(16384)
+            except socket.timeout:
+                # Keep long-lived downloads alive while the opposite direction flows.
+                continue
             if not blk:
+                if shutdown_on_eof:
+                    try:
+                        dst.shutdown(socket.SHUT_WR)
+                    except Exception:
+                        pass
                 break
             dst.sendall(blk)
     except Exception:
         pass
-    finally:
-        try:
-            dst.shutdown(socket.SHUT_WR)
-        except Exception:
-            pass
 
 
 class ProxyHandler(socketserver.BaseRequestHandler):
@@ -257,17 +263,20 @@ class ProxyHandler(socketserver.BaseRequestHandler):
             return
 
         upstream = socket.create_connection((WEBONE_HOST, WEBONE_PORT), timeout=20)
+        stop_evt = threading.Event()
         try:
-            upstream.settimeout(25)
-            conn.settimeout(25)
+            upstream.settimeout(120)
+            conn.settimeout(120)
             upstream.sendall(head_raw + b"\r\n\r\n" + rest)
-            t1 = threading.Thread(target=_relay, args=(conn, upstream), daemon=True)
-            t2 = threading.Thread(target=_relay, args=(upstream, conn), daemon=True)
+            t1 = threading.Thread(target=_relay, args=(conn, upstream, stop_evt, False), daemon=True)
+            t2 = threading.Thread(target=_relay, args=(upstream, conn, stop_evt, True), daemon=True)
             t1.start()
             t2.start()
-            t1.join()
             t2.join()
+            stop_evt.set()
+            t1.join(timeout=1.0)
         finally:
+            stop_evt.set()
             try:
                 upstream.close()
             except Exception:
