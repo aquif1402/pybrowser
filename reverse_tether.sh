@@ -1,0 +1,227 @@
+#!/usr/bin/env bash
+# Reverse Tether Launcher for Nokia 5233 (SymbioLink -> symbian_proxy -> WebOne)
+# Usage:
+#   ~/reverse_tether.sh                 # Auto-detect USB phone & run in foreground (Ctrl+C stops)
+#   ~/reverse_tether.sh --bg            # Run in background
+#   ~/reverse_tether.sh -s bt:<PHONE_BT_MAC>   # Specify Bluetooth / USB / Wi-Fi target
+#   ~/reverse_tether.sh --status        # Show proxy & tunnel status
+#   ~/reverse_tether.sh --stop          # Stop background tunnel & helper proxy
+
+set -u
+
+SYMDB="${SYMDB:-$(command -v symdb || echo "$HOME/.local/bin/symdb")}"
+PROXY_SCRIPT="${PROXY_SCRIPT:-$HOME/Downloads/symbian_proxy.py}"
+WEBONE_HOST="${WEBONE_HOST:-192.168.2.5}"
+WEBONE_PORT="${WEBONE_PORT:-8080}"
+PROXY_PORT="${PROXY_PORT:-8081}"
+PHONE_PORT="${PHONE_PORT:-8080}"
+
+STATE_DIR="$HOME/.cache/symbiolink_tether"
+TUNNEL_PID_FILE="$STATE_DIR/tunnel.pid"
+PROXY_PID_FILE="$STATE_DIR/proxy.pid"
+TUNNEL_LOG="$STATE_DIR/tunnel.log"
+PROXY_LOG="$STATE_DIR/proxy.log"
+
+SERIAL=""
+RUN_BG=0
+ACTION="start"
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -s|--serial)
+            SERIAL="${2:-}"
+            shift 2
+            ;;
+        --bg)
+            RUN_BG=1
+            shift
+            ;;
+        --stop)
+            ACTION="stop"
+            shift
+            ;;
+        --status)
+            ACTION="status"
+            shift
+            ;;
+        -h|--help)
+            sed -n '2,8p' "$0"
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            exit 2
+            ;;
+    esac
+done
+
+mkdir -p "$STATE_DIR"
+
+port_open() {
+    python3 -c "import socket,sys; s=socket.socket(); s.settimeout(1.0); sys.exit(0 if s.connect_ex((sys.argv[1], int(sys.argv[2])))==0 else 1)" "$1" "$2" 2>/dev/null
+}
+
+pid_alive() {
+    [ -f "$1" ] || return 1
+    local pid
+    pid=$(cat "$1" 2>/dev/null || true)
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+stop_services() {
+    local stopped=0
+    if pid_alive "$TUNNEL_PID_FILE"; then
+        local tpid
+        tpid=$(cat "$TUNNEL_PID_FILE")
+        kill "$tpid" 2>/dev/null || true
+        echo "Stopped background tunnel (PID $tpid)."
+        stopped=1
+    fi
+    rm -f "$TUNNEL_PID_FILE"
+    if pid_alive "$PROXY_PID_FILE"; then
+        local ppid
+        ppid=$(cat "$PROXY_PID_FILE")
+        kill "$ppid" 2>/dev/null || true
+        echo "Stopped symbian_proxy (PID $ppid)."
+        stopped=1
+    fi
+    rm -f "$PROXY_PID_FILE"
+    [ "$stopped" -eq 0 ] && echo "No background reverse_tether processes found."
+}
+
+show_status() {
+    echo "=== Reverse Tether Status ==="
+    if port_open "$WEBONE_HOST" "$WEBONE_PORT"; then
+        echo "WebOne ($WEBONE_HOST:$WEBONE_PORT): UP"
+    else
+        echo "WebOne ($WEBONE_HOST:$WEBONE_PORT): DOWN"
+    fi
+    if port_open "127.0.0.1" "$PROXY_PORT"; then
+        echo "symbian_proxy (127.0.0.1:$PROXY_PORT): UP"
+    else
+        echo "symbian_proxy (127.0.0.1:$PROXY_PORT): DOWN"
+    fi
+    if pid_alive "$TUNNEL_PID_FILE"; then
+        echo "Background tunnel: RUNNING (PID $(cat "$TUNNEL_PID_FILE"))"
+        tail -n 3 "$TUNNEL_LOG" 2>/dev/null || true
+    elif pgrep -f "symdb.*reverse.*tcp:$PHONE_PORT" >/dev/null 2>&1; then
+        echo "Reverse tunnel process: RUNNING ($(pgrep -f "symdb.*reverse.*tcp:$PHONE_PORT" | tr '\n' ' '))"
+    else
+        echo "Reverse tunnel: NOT RUNNING (in this script's pidfile/pgrep)"
+    fi
+}
+
+if [ "$ACTION" = "stop" ]; then
+    stop_services
+    exit 0
+fi
+
+if [ "$ACTION" = "status" ]; then
+    show_status
+    exit 0
+fi
+
+if [ ! -x "$SYMDB" ]; then
+    echo "Error: symdb not found at $SYMDB" >&2
+    exit 1
+fi
+if [ ! -f "$PROXY_SCRIPT" ]; then
+    echo "Error: proxy script not found at $PROXY_SCRIPT" >&2
+    exit 1
+fi
+
+# 1. Ensure WebOne is running
+if ! port_open "$WEBONE_HOST" "$WEBONE_PORT"; then
+    echo "WebOne ($WEBONE_HOST:$WEBONE_PORT) not listening; trying systemctl start webone..."
+    if command -v systemctl >/dev/null 2>&1; then
+        sudo systemctl start webone || true
+        sleep 1
+    fi
+    if ! port_open "$WEBONE_HOST" "$WEBONE_PORT"; then
+        echo "Warning: WebOne still unreachable at $WEBONE_HOST:$WEBONE_PORT" >&2
+    fi
+fi
+
+# 2. Ensure symbian_proxy.py is running on 127.0.0.1:8081
+STARTED_PROXY_PID=""
+if ! port_open "127.0.0.1" "$PROXY_PORT"; then
+    echo "Starting symbian_proxy.py on 127.0.0.1:$PROXY_PORT..."
+    nohup python3 "$PROXY_SCRIPT" >"$PROXY_LOG" 2>&1 &
+    STARTED_PROXY_PID=$!
+    echo "$STARTED_PROXY_PID" > "$PROXY_PID_FILE"
+    sleep 1
+    if ! port_open "127.0.0.1" "$PROXY_PORT"; then
+        echo "Error: symbian_proxy.py failed to listen on 127.0.0.1:$PROXY_PORT" >&2
+        cat "$PROXY_LOG" >&2 || true
+        exit 1
+    fi
+fi
+
+# 3. Pick phone target (default USB if present)
+if [ -z "$SERIAL" ]; then
+    DEV_LINE=$("$SYMDB" devices 2>/dev/null | awk '/^\s*usb:/ {print $1; exit}' || true)
+    if [ -n "$DEV_LINE" ]; then
+        SERIAL="$DEV_LINE"
+    else
+        DEV_LINE=$("$SYMDB" devices 2>/dev/null | awk 'NR>1 && $1 !~ /^no$/ {print $1; exit}' || true)
+        SERIAL="$DEV_LINE"
+    fi
+fi
+
+if [ -z "$SERIAL" ]; then
+    echo "No SymbioLink phone detected. Plug USB (PC Suite mode) or start SymbioLink on phone." >&2
+    exit 1
+fi
+echo "Target phone: $SERIAL"
+
+# 4. Ensure full SymbioLink app (not just boot symbiolinkd daemon) is active for port forwarding
+CAPS_OUT=$("$SYMDB" -s "$SERIAL" caps 2>/dev/null || true)
+if ! printf '%s' "$CAPS_OUT" | grep -q '"forward"'; then
+    echo "Boot daemon only detected; starting full SymbioLink app on phone..."
+    "$SYMDB" -s "$SERIAL" daemon app || true
+    echo "Waiting for SymbioLink app to initialize..."
+    for _i in 1 2 3 4 5 6 7 8; do
+        sleep 2
+        CAPS_OUT=$("$SYMDB" -s "$SERIAL" caps 2>/dev/null || true)
+        if printf '%s' "$CAPS_OUT" | grep -q '"forward"'; then
+            break
+        fi
+    done
+fi
+
+cleanup_fg() {
+    if [ -n "$STARTED_PROXY_PID" ] && kill -0 "$STARTED_PROXY_PID" 2>/dev/null; then
+        kill "$STARTED_PROXY_PID" 2>/dev/null || true
+        rm -f "$PROXY_PID_FILE"
+    fi
+}
+
+# Stop any prior background tunnel managed by this script
+if pid_alive "$TUNNEL_PID_FILE"; then
+    kill "$(cat "$TUNNEL_PID_FILE")" 2>/dev/null || true
+    rm -f "$TUNNEL_PID_FILE"
+    sleep 0.5
+fi
+
+if [ "$RUN_BG" -eq 1 ]; then
+    nohup "$SYMDB" -s "$SERIAL" reverse "tcp:$PHONE_PORT" "tcp:127.0.0.1:$PROXY_PORT" -v >"$TUNNEL_LOG" 2>&1 &
+    TPID=$!
+    echo "$TPID" > "$TUNNEL_PID_FILE"
+    sleep 2
+    if kill -0 "$TPID" 2>/dev/null; then
+        echo "Reverse tether running in background (PID $TPID)."
+        echo "Phone 127.0.0.1:$PHONE_PORT -> PC 127.0.0.1:$PROXY_PORT -> WebOne $WEBONE_HOST:$WEBONE_PORT"
+        echo "Check status: $0 --status | Stop: $0 --stop"
+        exit 0
+    else
+        echo "Failed to keep tunnel running. Log:" >&2
+        cat "$TUNNEL_LOG" >&2 || true
+        rm -f "$TUNNEL_PID_FILE"
+        exit 1
+    fi
+fi
+
+trap cleanup_fg EXIT INT TERM
+echo "Starting reverse tether: phone 127.0.0.1:$PHONE_PORT -> PC 127.0.0.1:$PROXY_PORT -> WebOne $WEBONE_HOST:$WEBONE_PORT"
+echo "Press Ctrl+C to stop."
+"$SYMDB" -s "$SERIAL" reverse "tcp:$PHONE_PORT" "tcp:127.0.0.1:$PROXY_PORT" -v

@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.pyo
+*.bak
+*.log
+*.tmp
+pybrowser_bookmarks.txt
+pybrowser_history.txt
+pybrowser_settings.txt
+pybrowser_crash.log
+.cache/
