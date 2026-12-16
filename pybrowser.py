@@ -608,6 +608,38 @@ def _parse_headers(head_raw):
     return status, headers
 
 
+def _parse_content_range(cr_val):
+    """Parse 'bytes START-END/TOTAL' -> (start_int_or_None, end_int_or_None, total_int_or_None)."""
+    if not cr_val:
+        return None, None, None
+    s = cr_val.strip().lower()
+    if s.startswith("bytes"):
+        s = s[5:].strip()
+    sl = s.find("/")
+    if sl >= 0:
+        span_s = s[:sl].strip()
+        tot_s = s[sl + 1:].strip()
+    else:
+        span_s = s
+        tot_s = "*"
+    tot = None
+    if tot_s and tot_s != "*":
+        try:
+            tot = int(tot_s)
+        except Exception:
+            tot = None
+    dash = span_s.find("-")
+    if dash < 0:
+        return None, None, tot
+    try:
+        r_start = int(span_s[:dash].strip())
+        end_str = span_s[dash + 1:].strip()
+        r_end = end_str and int(end_str) or None
+        return r_start, r_end, tot
+    except Exception:
+        return None, None, tot
+
+
 def _decode_chunked(data):
     out = []
     pos = 0
@@ -1352,11 +1384,22 @@ class _DlPart:
         if status >= 400:
             self._fail("HTTP %d" % status)
             return
-        if self.part_idx > 0 and status != 206:
-            self._close_io()
-            self.parent._on_part_no_range(self)
-            return
-        if self.written > 0 and status == 206 and self.path and os.path.exists(self.path):
+        expected_start = self.start_byte + self.written
+        cr_start, _cr_end, _cr_tot = _parse_content_range(headers.get("content-range", ""))
+        if self.part_idx > 0:
+            if status != 206 or cr_start != expected_start:
+                self._close_io()
+                self.parent._on_part_no_range(self)
+                return
+        elif self.written > 0:
+            if status != 206 or cr_start != expected_start:
+                if status == 200 or cr_start == 0:
+                    self.written = 0
+                else:
+                    self._close_io()
+                    self.parent._on_part_no_range(self)
+                    return
+        if self.written > 0 and status == 206 and cr_start == expected_start and self.path and os.path.exists(self.path):
             self.fh = open(self.path, "ab", 65536)
         else:
             self.written = 0
@@ -1899,6 +1942,7 @@ class BgDownload:
         ar = headers.get("accept-ranges", "").lower()
 
         resumed_ok = 0
+        cr_start, _cr_end, cr_tot = _parse_content_range(headers.get("content-range", ""))
         if self.mem_mode:
             if body_clen is not None and body_clen > self.max_mem:
                 self._fail("too large")
@@ -1909,20 +1953,11 @@ class BgDownload:
             self.written = 0
             self.resume_from = 0
             self.can_resume = 0
-        elif self.resume_from > 0 and status == 206 and self.path and os.path.exists(self.path):
+        elif (self.resume_from > 0 and status == 206 and cr_start == self.resume_from
+              and self.path and os.path.exists(self.path)):
             resumed_ok = 1
-            cr = headers.get("content-range", "")
-            tot = None
-            sl = cr.find("/")
-            if sl >= 0:
-                tot_s = cr[sl + 1:].strip()
-                if tot_s and tot_s != "*":
-                    try:
-                        tot = int(tot_s)
-                    except Exception:
-                        tot = None
-            if tot is not None:
-                self.clen = tot
+            if cr_tot is not None:
+                self.clen = cr_tot
             elif body_clen is not None:
                 self.clen = self.resume_from + body_clen
             self.fh = open(self.path, "ab", 65536)
@@ -1932,14 +1967,23 @@ class BgDownload:
             if not self.path:
                 self.fname = _guess_filename(self.cur_url, headers)
                 self.path = _unique_download_path(self.fname)
-            self.clen = body_clen
-            self.can_resume = (ar.find("bytes") >= 0) or (body_clen is not None and not self.chunked)
+            if cr_tot is not None and status == 206:
+                self.clen = cr_tot
+            else:
+                self.clen = body_clen
+            if self.resume_from > 0 and (status == 200 or cr_start == 0):
+                # Server ignored our Range resume offset; disable further Range auto-resume on this job.
+                self.can_resume = 0
+            else:
+                self.can_resume = (ar.find("bytes") >= 0) or (body_clen is not None and not self.chunked)
             can_split = (
                 self.dl_threads > 1
+                and self.resume_from == 0
                 and body_clen is not None
                 and body_clen >= MIN_MT_BYTES
                 and not self.chunked
                 and ar != "none"
+                and self.can_resume
             )
             if can_split:
                 # SymbioLink caps total concurrent phone channels at 4 (MAX_CHANNELS = 4).

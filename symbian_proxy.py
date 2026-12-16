@@ -100,14 +100,16 @@ def _cleanup_cache():
         pass
 
 
-def _parse_range_start(head_raw):
-    m = re.search(rb"^Range:\s*bytes=(\d+)-", head_raw, re.IGNORECASE | re.MULTILINE)
+def _parse_range_header(head_raw):
+    m = re.search(rb"^Range:\s*bytes=(\d+)-(\d*)", head_raw, re.IGNORECASE | re.MULTILINE)
     if m:
         try:
-            return int(m.group(1))
+            start = int(m.group(1))
+            end = int(m.group(2)) if m.group(2) else None
+            return start, end
         except ValueError:
-            return None
-    return None
+            return None, None
+    return None, None
 
 
 def _handle_nokia_media(conn, req_target, head_raw=b""):
@@ -180,9 +182,10 @@ def _handle_nokia_media(conn, req_target, head_raw=b""):
 
         size = os.path.getsize(cache_path)
         fname = "%s.%s" % (safe_name, fmt)
-        r_start = _parse_range_start(head_raw)
+        r_start, r_end = _parse_range_header(head_raw)
         if r_start is not None and 0 <= r_start < size:
-            rem = size - r_start
+            actual_end = size - 1 if r_end is None else min(size - 1, max(r_start, r_end))
+            rem = (actual_end - r_start) + 1
             hdr = (
                 "HTTP/1.0 206 Partial Content\r\n"
                 "Content-Type: %s\r\n"
@@ -191,10 +194,11 @@ def _handle_nokia_media(conn, req_target, head_raw=b""):
                 "Content-Length: %d\r\n"
                 "Content-Disposition: attachment; filename=\"%s\"\r\n"
                 "Connection: close\r\n\r\n"
-                % (ctype, r_start, size - 1, size, rem, fname)
+                % (ctype, r_start, actual_end, size, rem, fname)
             ).encode("ascii")
             offset = r_start
         else:
+            rem = size
             hdr = (
                 "HTTP/1.0 200 OK\r\n"
                 "Content-Type: %s\r\n"
@@ -207,14 +211,16 @@ def _handle_nokia_media(conn, req_target, head_raw=b""):
             offset = 0
 
         conn.sendall(hdr)
+        left = rem
         with open(cache_path, "rb") as fh:
             if offset:
                 fh.seek(offset)
-            while True:
-                blk = fh.read(32768)
+            while left > 0:
+                blk = fh.read(min(32768, left))
                 if not blk:
                     break
                 conn.sendall(blk)
+                left -= len(blk)
     except Exception as exc:
         err = str(exc).encode("utf-8", "replace")
         try:
