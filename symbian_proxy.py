@@ -339,6 +339,28 @@ def _build_stream_segment(raw_url, seg_idx, seg_dur, fps, width, jpeg_q):
             if frames:
                 seg_ms = max(seg_ms, int(len(frames) * 1000.0 / max(1, fps)))
 
+            if not frames and seg_ms < 200 and seg_idx > 0:
+                hdr = struct.pack("<4sHHHHII", b"PYV1", 100, 0, 0, 0, 0, 0)
+                tmp_seg = seg_path + ".tmp"
+                with open(tmp_seg, "wb") as out:
+                    out.write(hdr)
+                os.replace(tmp_seg, seg_path)
+                return seg_path
+
+            meta_path = os.path.join(sdir, "meta.json")
+            observed_ms = seg_idx * seg_dur * 1000 + seg_ms
+            if observed_ms > 0 and os.path.isfile(meta_path):
+                try:
+                    with open(meta_path, "r", encoding="utf-8") as mf:
+                        mdata = json.load(mf)
+                    if int(mdata.get("duration_ms") or 0) < observed_ms:
+                        mdata["duration_ms"] = observed_ms
+                        mdata["total_segs"] = (observed_ms + seg_dur * 1000 - 1) // (seg_dur * 1000)
+                        with open(meta_path, "w", encoding="utf-8") as mf:
+                            json.dump(mdata, mf)
+                except Exception:
+                    pass
+
             hdr = struct.pack(
                 "<4sHHHHII",
                 b"PYV1",

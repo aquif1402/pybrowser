@@ -2339,6 +2339,7 @@ class PyBrowser:
         self.pl_prefetch_dl = None
         self.pl_snd = None
         self.pl_snd_unit = 0
+        self.pl_snd_gen = 0
         self.pl_snd_ended = 0
         self.pl_snd_started = 0
         self.pl_vimg = None
@@ -2350,6 +2351,7 @@ class PyBrowser:
         self._pl_timer = e32.Ao_timer()
         self._pl_timer_on = 0
         self._pl_jpg_path = ""
+        self._pl_jpg_dir = ""
         self._pl_audio_dir = ""
 
         self.tab = 0
@@ -4619,6 +4621,7 @@ class PyBrowser:
                     pass
 
     def _pl_stop_sound(self):
+        self.pl_snd_gen = self.pl_snd_gen + 1
         if self.pl_snd is not None:
             try:
                 self.pl_snd.stop()
@@ -4653,8 +4656,10 @@ class PyBrowser:
         except Exception:
             pass
 
-    def _pl_on_snd_cb(self, prev, cur, err):
+    def _pl_on_snd_cb(self, prev, cur, err, gen=None):
         try:
+            if gen is not None and gen != self.pl_snd_gen:
+                return
             if err != 0:
                 self.pl_snd_ended = 1
                 return
@@ -4668,6 +4673,8 @@ class PyBrowser:
         if audio is None or not path or not os.path.exists(path):
             return 0
         try:
+            self.pl_snd_gen = self.pl_snd_gen + 1
+            gen = self.pl_snd_gen
             self.pl_snd = audio.Sound.open(to_unicode(path, "utf-8"))
             raw_dur = 0
             try:
@@ -4676,7 +4683,12 @@ class PyBrowser:
                 raw_dur = 0
             # PyS60 audio.Sound returns microseconds on S60; handle ms fallback cleanly.
             if expected_ms > 0:
-                self.pl_snd_unit = (raw_dur > expected_ms * 50) and 1000 or 1
+                if raw_dur > expected_ms * 50:
+                    self.pl_snd_unit = 1000
+                elif IN_S60 and raw_dur <= 0:
+                    self.pl_snd_unit = 1000
+                else:
+                    self.pl_snd_unit = 1
             else:
                 self.pl_snd_unit = (IN_S60 or raw_dur > 600000) and 1000 or 1
                 if raw_dur > 0:
@@ -4692,7 +4704,7 @@ class PyBrowser:
             if start_play:
                 self.pl_snd_ended = 0
                 self.pl_snd_started = 1
-                self.pl_snd.play(1, 0, self._pl_on_snd_cb)
+                self.pl_snd.play(1, 0, lambda pr, cu, er, g=gen: self._pl_on_snd_cb(pr, cu, er, g))
                 self._pl_apply_volume()
             return 1
         except Exception:
@@ -4792,6 +4804,7 @@ class PyBrowser:
         self.pl_total_segs = 0
         self.pl_cur_seg = 0
         self._pl_jpg_path = _stream_frame_tmp_path()
+        self._pl_jpg_dir = os.path.dirname(self._pl_jpg_path)
         self._pl_audio_dir = _stream_audio_dir()
         self._ensure_img()
         self.draw_player()
@@ -4910,8 +4923,12 @@ class PyBrowser:
         jpg_bytes = parsed["blob"][off:off + flen]
         fw = parsed["fw"]
         fh = parsed["fh"]
+        if self._pl_jpg_dir:
+            jpath = os.path.join(self._pl_jpg_dir, "f_%d.jpg" % (fidx % 2))
+        else:
+            jpath = self._pl_jpg_path
         try:
-            out = open(self._pl_jpg_path, "wb")
+            out = open(jpath, "wb")
             try:
                 out.write(jpg_bytes)
             finally:
@@ -4924,7 +4941,7 @@ class PyBrowser:
                         pass
                 self.pl_vimg = graphics.Image.new((fw, fh), mode="RGB16")
                 self.pl_vimg_size = (fw, fh)
-            self.pl_vimg.load(to_unicode(self._pl_jpg_path, "utf-8"))
+            self.pl_vimg.load(to_unicode(jpath, "utf-8"))
             self.pl_last_fidx = fidx
         except Exception:
             pass
@@ -4935,7 +4952,22 @@ class PyBrowser:
         self.pl_loading = 0
         self.pl_status = u""
         self.pl_last_fidx = -1
-        seg_ms = max(1000, int(parsed.get("seg_ms") or (STREAM_SEG_DUR * 1000)))
+        raw_seg_ms = int(parsed.get("seg_ms") or 0)
+        if (not parsed.get("frames")) and ((not parsed.get("audio")) or raw_seg_ms < 200):
+            self._pl_stop_sound()
+            self.pl_paused = 1
+            self.pl_pause_ms = 0
+            self.pl_status = u"Finished"
+            self.draw_player()
+            return
+        seg_ms = max(1000, raw_seg_ms or (STREAM_SEG_DUR * 1000))
+        # Repair underestimated ffprobe header durations (e.g. fragmented streams reporting 3.04s)
+        if seg_ms >= (STREAM_SEG_DUR * 1000) - 1500:
+            if self.pl_total_segs <= seg_idx + 1:
+                self.pl_total_segs = seg_idx + 2
+            min_ms = (seg_idx + 1) * STREAM_SEG_DUR * 1000
+            if self.pl_total_ms < min_ms:
+                self.pl_total_ms = min_ms
         if seek_in_seg_ms >= seg_ms:
             seek_in_seg_ms = max(0, seg_ms - 250)
         fidx = int((seek_in_seg_ms * parsed["fps_x100"]) / 100000)
@@ -5063,7 +5095,8 @@ class PyBrowser:
             seg_ms = max(1000, int(self.pl_cur_data.get("seg_ms") or (STREAM_SEG_DUR * 1000)))
             if self.pl_snd_ended or pos_ms >= seg_ms - 80:
                 next_seg = self.pl_cur_seg + 1
-                if self.pl_total_segs > 0 and next_seg >= self.pl_total_segs:
+                is_short_end = (seg_ms < (STREAM_SEG_DUR * 1000) - 1500)
+                if is_short_end or (self.pl_total_segs > 1 and next_seg >= self.pl_total_segs and seg_ms < (STREAM_SEG_DUR * 1000) - 500):
                     self._pl_stop_sound()
                     self.pl_paused = 1
                     self.pl_pause_ms = seg_ms
