@@ -40,6 +40,7 @@ Nokia 5233 (PyBrowser on PyS60 2.0.0 / 1.4.5)
 
 - `pybrowser.py` — PyS60 browser & multithreaded download client (bundled into `PyBrowser.sis` or pushed to `E:\data\python\pybrowser.py`)
 - `symbian_proxy.py` — PC wrapper proxy & `ffmpeg` media transcoder (`127.0.0.1:8081` → WebOne)
+- `pybrowser_gui.py` — GTK 3 PC companion GUI (`pybrowser-gui`) for dependency checks, USB/Bluetooth/Wi-Fi device discovery, and reverse tether control
 - `reverse_tether.sh` — Ubuntu helper script (`pybrowser-tether`) to verify WebOne, start `symbian_proxy.py`, launch SymbioLink app on phone, and open `symdb reverse`
 - `packaging/phone/build_sis.py` — Pure-Python Symbian 9 SIS builder creating standalone `PyBrowser.sis` (`0xe1234b01`) and one-file `PyBrowser_Mega.sis` (`PyBrowser` + `PyS60 2.0.0` + `PyS60 1.4.5` + `SymbioLink`)
 - `packaging/pc/build_deb.sh`, `packaging/pc/install-pc.sh`, `packaging/pc/pybrowser-proxy.service` — Single-package Ubuntu/Debian builder (`dist/pybrowser-tether_1.0.0_all.deb`) and installer
@@ -66,6 +67,7 @@ Transfer `/usr/share/pybrowser/phone/PyBrowser_Mega.sis` (or `dist/PyBrowser_Meg
 
 ### 3. Connect & Browse
 ```bash
-pybrowser-tether          # or ./reverse_tether.sh
+pybrowser-gui             # or ./pybrowser_gui.py (GTK 3 PC GUI)
+pybrowser-tether          # or ./reverse_tether.sh (CLI)
 ```
 Plug USB in **PC Suite** mode (or start **SymbioLink** on phone) and open **PyBrowser** directly from the phone menu!

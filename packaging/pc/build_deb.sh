@@ -38,6 +38,7 @@ mkdir -p \
     "$STAGE/DEBIAN" \
     "$STAGE/usr/share/pybrowser/symbiolink/data" \
     "$STAGE/usr/share/pybrowser/phone" \
+    "$STAGE/usr/share/applications" \
     "$STAGE/usr/bin" \
     "$STAGE/lib/udev/rules.d" \
     "$STAGE/lib/systemd/system"
@@ -45,6 +46,7 @@ mkdir -p \
 # Core PyBrowser reverse-tether scripts (explicitly excluding gamepad_bridge.py / gamepad_mgr.py)
 install -m 0644 "$REPO_ROOT/symbian_proxy.py" "$STAGE/usr/share/pybrowser/symbian_proxy.py"
 install -m 0644 "$REPO_ROOT/pybrowser.py" "$STAGE/usr/share/pybrowser/pybrowser.py"
+install -m 0755 "$REPO_ROOT/pybrowser_gui.py" "$STAGE/usr/share/pybrowser/pybrowser_gui.py"
 install -m 0755 "$REPO_ROOT/reverse_tether.sh" "$STAGE/usr/share/pybrowser/reverse_tether.sh"
 
 # Phone SIS artifacts (build if not already present and python3 build_sis succeeds)
@@ -90,6 +92,24 @@ exec /usr/share/pybrowser/reverse_tether.sh "$@"
 EOF
 chmod 0755 "$STAGE/usr/bin/pybrowser-tether"
 
+cat > "$STAGE/usr/bin/pybrowser-gui" <<'EOF'
+#!/usr/bin/env bash
+exec /usr/bin/python3 /usr/share/pybrowser/pybrowser_gui.py "$@"
+EOF
+chmod 0755 "$STAGE/usr/bin/pybrowser-gui"
+
+cat > "$STAGE/usr/share/applications/pybrowser-tether.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=PyBrowser Reverse Tether
+Comment=Check dependencies, discover Nokia S60 phone, and connect reverse tether
+Exec=/usr/bin/pybrowser-gui
+Icon=network-wired
+Terminal=false
+Categories=Network;Utility;
+EOF
+chmod 0644 "$STAGE/usr/share/applications/pybrowser-tether.desktop"
+
 cat > "$STAGE/usr/bin/symdb" <<'EOF'
 #!/usr/bin/env python3
 import os
@@ -125,7 +145,7 @@ Section: net
 Priority: optional
 Architecture: $PKG_ARCH
 Maintainer: PyBrowser Contributors <noreply@example.com>
-Depends: python3 (>= 3.10), python3-serial, ffmpeg
+Depends: python3 (>= 3.10), python3-serial, python3-gi, gir1.2-gtk-3.0, ffmpeg
 Recommends: webone
 Installed-Size: $INSTALLED_KB
 Description: PyBrowser Reverse Tether & Proxy Suite for Symbian S60
