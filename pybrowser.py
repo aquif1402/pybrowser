@@ -60,7 +60,6 @@ PTR_DRAG = 0x107
 
 DEFAULT_BOOKMARKS = [
     (u"Invidious (YouTube)", "https://inv.muellers-software.org/"),
-    (u"Bhabiji (Invidious)", "https://inv.muellers-software.org/search?q=bhabiji+ghar+par+hain"),
     (u"DuckDuckGo Lite", "https://lite.duckduckgo.com/lite/"),
     (u"FrogFind (Retro)", "http://frogfind.com/"),
     (u"68k News", "http://68k.news/"),
@@ -2176,15 +2175,20 @@ class PyBrowser:
         ]
 
     def on_tab(self, idx):
-        self.hist_view = 0
-        self.tab = idx
-        appuifw.app.screen = self.fullscreen and "full" or "normal"
-        appuifw.app.body = self.canvas
-        self._ensure_img()
-        if idx == 0:
-            self.on_resize()
-        else:
-            self._redraw_active_tab()
+        if self._quitting:
+            return
+        try:
+            self.hist_view = 0
+            self.tab = idx
+            appuifw.app.screen = self.fullscreen and "full" or "normal"
+            appuifw.app.body = self.canvas
+            self._ensure_img()
+            if idx == 0:
+                self.on_resize()
+            else:
+                self._redraw_active_tab()
+        except Exception:
+            _log_crash("on_tab")
 
     def _switch_tab(self, idx):
         appuifw.app.activate_tab(idx)
@@ -3063,6 +3067,12 @@ class PyBrowser:
     def on_canvas_event(self, ev):
         if self._quitting or self.canvas is None:
             return
+        try:
+            self._handle_canvas_event(ev)
+        except Exception:
+            _log_crash("on_canvas_event")
+
+    def _handle_canvas_event(self, ev):
         etype = ev.get("type")
         if ev.has_key("pos"):
             x, y = ev["pos"]
@@ -3514,7 +3524,10 @@ class PyBrowser:
         elif pick == 4:
             fmt = "mp3"
             dur = 0
-        name_hint = _as_bytes(self.cur_title or label or "video")[:32]
+        title_u = self.cur_title or label or u"video"
+        if type(title_u) is not type(u""):
+            title_u = to_unicode(title_u, "utf-8")
+        name_hint = _as_bytes(title_u[:32])
         trans_url = (
             "http://%s:%d/__nokia_media?fmt=%s&dur=%d&start=%s&name=%s&url=%s"
             % (self.proxy_host, self.proxy_port, fmt, dur,
