@@ -1194,7 +1194,7 @@ class _DlPart:
                 self.sock.setblocking(0)
             except Exception:
                 pass
-        self.fh = open(self.path, "wb")
+        self.fh = open(self.path, "wb", 65536)
         self.written = 0
         self.state = "downloading"
         if rest:
@@ -1256,7 +1256,7 @@ class _DlPart:
     def _schedule_next_recv(self):
         if not self.nb_mode and self.sock is not None and self.state in ("headers", "downloading"):
             gen = self._conn_gen
-            self.sock.recv(16384, 0, lambda d, g=gen: self._on_recv(d, g))
+            self.sock.recv(32768, 0, lambda d, g=gen: self._on_recv(d, g))
 
     def poll_step(self):
         if not self.nb_mode or self.sock is None or select is None:
@@ -1278,13 +1278,13 @@ class _DlPart:
                         self._on_conn(None)
                 return
             loops = 0
-            while loops < 10 and self.state in ("headers", "downloading") and self.sock is not None:
+            while loops < 24 and self.state in ("headers", "downloading") and self.sock is not None:
                 loops = loops + 1
                 r, _w, _x = select.select([self.sock], [], [], 0)
                 if not r:
                     break
                 try:
-                    blk = self.sock.recv(16384)
+                    blk = self.sock.recv(32768)
                 except Exception, rexc:
                     err_no = 0
                     try:
@@ -1357,10 +1357,10 @@ class _DlPart:
             self.parent._on_part_no_range(self)
             return
         if self.written > 0 and status == 206 and self.path and os.path.exists(self.path):
-            self.fh = open(self.path, "ab")
+            self.fh = open(self.path, "ab", 65536)
         else:
             self.written = 0
-            self.fh = open(self.path, "wb")
+            self.fh = open(self.path, "wb", 65536)
         self.retries = 0
         self.retry_at = 0.0
         self.state = "downloading"
@@ -1698,7 +1698,7 @@ class BgDownload:
     def _schedule_next_recv(self):
         if not self.nb_mode and self.sock is not None and self.state in ("headers", "downloading"):
             gen = self._conn_gen
-            self.sock.recv(8192, 0, lambda d, g=gen: self._on_recv(d, g))
+            self.sock.recv(32768, 0, lambda d, g=gen: self._on_recv(d, g))
 
     def _on_part_no_range(self, bad_part):
         if self.state in ("cancelled", "paused", "done", "error") or not self.parts:
@@ -1731,15 +1731,15 @@ class BgDownload:
 
     def _merge_parts(self):
         try:
-            out = open(self.path, "wb")
+            out = open(self.path, "wb", 65536)
             total = 0
             try:
                 for p in self.parts:
                     if p.path and os.path.exists(p.path):
-                        pf = open(p.path, "rb")
+                        pf = open(p.path, "rb", 65536)
                         try:
                             while 1:
-                                blk = pf.read(16384)
+                                blk = pf.read(65536)
                                 if not blk:
                                     break
                                 out.write(blk)
@@ -1819,13 +1819,13 @@ class BgDownload:
                         self._on_conn(None)
                 return
             loops = 0
-            while loops < 8 and self.state in ("headers", "downloading") and self.sock is not None:
+            while loops < 24 and self.state in ("headers", "downloading") and self.sock is not None:
                 loops = loops + 1
                 r, _w, _x = select.select([self.sock], [], [], 0)
                 if not r:
                     break
                 try:
-                    blk = self.sock.recv(8192)
+                    blk = self.sock.recv(32768)
                 except Exception, rexc:
                     err_no = 0
                     try:
@@ -1925,7 +1925,7 @@ class BgDownload:
                 self.clen = tot
             elif body_clen is not None:
                 self.clen = self.resume_from + body_clen
-            self.fh = open(self.path, "ab")
+            self.fh = open(self.path, "ab", 65536)
             self.written = self.resume_from
             self.can_resume = 1
         else:
@@ -1942,7 +1942,8 @@ class BgDownload:
                 and ar != "none"
             )
             if can_split:
-                k = min(self.dl_threads, MAX_DL_THREADS, max(1, int(body_clen / 32768)))
+                # SymbioLink caps total concurrent phone channels at 4 (MAX_CHANNELS = 4).
+                k = min(self.dl_threads, 4, max(1, int(body_clen / 32768)))
                 if k > 1:
                     self._spd_t = time.time()
                     self._spd_bytes = 0
@@ -1971,7 +1972,7 @@ class BgDownload:
                         j = j + 1
                     self._sync_parts()
                     return
-            self.fh = open(self.path, "wb")
+            self.fh = open(self.path, "wb", 65536)
             self.written = 0
             self.resume_from = 0
 
@@ -3890,7 +3891,7 @@ class PyBrowser:
             if dl.nb_mode and dl.state in ("connecting", "headers", "downloading"):
                 has_nb = 1
                 break
-        interval = has_nb and 0.06 or 0.4
+        interval = has_nb and 0.02 or 0.4
         self._dl_timer_on = 1
         try:
             self._dl_timer.after(interval, self._on_dl_tick)
@@ -3931,7 +3932,7 @@ class PyBrowser:
                 active = active + started
 
             self._dl_ui_ticks = self._dl_ui_ticks + 1
-            should_draw = (not has_nb) or (self._dl_ui_ticks % 5 == 0) or notify_done or notify_err or started
+            should_draw = (not has_nb) or (self._dl_ui_ticks % 25 == 0) or notify_done or notify_err or started
             if should_draw and not self.drag_active and not self.hist_view:
                 if self.tab == 0:
                     self.draw_page()
