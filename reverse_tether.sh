@@ -9,9 +9,22 @@
 
 set -u
 
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SYMDB="${SYMDB:-$(command -v symdb || echo "$HOME/.local/bin/symdb")}"
-PROXY_SCRIPT="${PROXY_SCRIPT:-$HOME/Downloads/symbian_proxy.py}"
-WEBONE_HOST="${WEBONE_HOST:-192.168.2.5}"
+if [ -z "${PROXY_SCRIPT:-}" ]; then
+    if [ -f "$SCRIPT_DIR/symbian_proxy.py" ]; then
+        PROXY_SCRIPT="$SCRIPT_DIR/symbian_proxy.py"
+    else
+        PROXY_SCRIPT="$HOME/Downloads/symbian_proxy.py"
+    fi
+fi
+if [ -z "${WEBONE_HOST:-}" ] && [ -f /etc/webone.conf ]; then
+    WEBONE_HOST=$(awk -F= '/^[[:space:]]*[Ii][Pp][[:space:]]*=/{gsub(/[[:space:]\r]/,"",$2); if($2!="0.0.0.0" && $2!="::" && $2!="*") print $2; exit}' /etc/webone.conf 2>/dev/null || true)
+fi
+if [ -z "${WEBONE_PORT:-}" ] && [ -f /etc/webone.conf ]; then
+    WEBONE_PORT=$(awk -F= '/^[[:space:]]*[Pp][Oo][Rr][Tt][[:space:]]*=/{gsub(/[[:space:]\r]/,"",$2); if($2 ~ /^[0-9]+$/) print $2; exit}' /etc/webone.conf 2>/dev/null || true)
+fi
+WEBONE_HOST="${WEBONE_HOST:-127.0.0.1}"
 WEBONE_PORT="${WEBONE_PORT:-8080}"
 PROXY_PORT="${PROXY_PORT:-8081}"
 PHONE_PORT="${PHONE_PORT:-8080}"

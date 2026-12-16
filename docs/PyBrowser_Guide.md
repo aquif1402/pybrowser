@@ -1,24 +1,19 @@
 # PyBrowser Complete Guide, Structure & Known Bugs
 
 **Target Device:** Nokia 5233 (`RM-625`, Symbian S60 5th Edition / PyS60 2.0.0 Python 2.5.4)  
-**Latest Build:** `pybrowser.py` (`3838` lines, `136621` bytes)  
-**Companion Proxy:** `symbian_proxy.py` (`265` lines) + WebOne (`0.19.0`, `192.168.2.5:8080`)
+**Latest Build:** `pybrowser.py` (`4367` lines, `155713` bytes)  
+**Companion Proxy:** `symbian_proxy.py` + WebOne (`0.19.0`, `/etc/webone.conf` or `127.0.0.1:8080`)
 
 ---
 
 ## 1. File Locations
 
-### On Ubuntu PC
-- Browser script: `$HOME/Downloads/pybrowser.py`
-- Pre-recent-edits backup: `$HOME/Downloads/pybrowser.py.bak`
-- PC proxy & media transcoder: `$HOME/Downloads/symbian_proxy.py`
-- This guide: `$HOME/Downloads/PyBrowser_Guide.md`
-
-### On 1 TB HDD (`Games` Folder)
-- Latest script copy: `/media/aqif/365C3A725C3A2CCD/Games/pybrowser.py`
-- Snapshot backup (2026-12-15): `/media/aqif/365C3A725C3A2CCD/Games/pybrowser_backup_20261215.py`
-- Guide: `/media/aqif/365C3A725C3A2CCD/Games/PyBrowser_Guide.md`
-- Earlier docs: `/media/aqif/365C3A725C3A2CCD/Games/Nokia_5233_Reverse_Tether_Guide.md`, `/media/aqif/365C3A725C3A2CCD/Games/PyBrowser_Dev_Status.md`
+### In This Repository (PC)
+- Browser script: `./pybrowser.py`
+- PC proxy & media transcoder: `./symbian_proxy.py`
+- Reverse tether launcher: `./reverse_tether.sh`
+- Replication guide: `./docs/Symbian_Reverse_Proxy_Guide.md`
+- This guide: `./docs/PyBrowser_Guide.md`
 
 ### On Nokia 5233 (`E:\`)
 - Installed script: `E:\data\python\pybrowser.py`

@@ -24,33 +24,35 @@ Symbian phones (especially S60v3/S60v5 devices without Wi-Fi or working cellular
          ▼  symbian_proxy.py (127.0.0.1:8081)
             ├─ /__nokia_media?... -> ffmpeg transcode to 320px MPEG-4 SP + AAC (.mp4) or MP3
             │                        cached in /tmp/symbian_cache_<md5>, served w/ Range 206
-            └─ All HTTP/HTTPS proxy traffic -> WebOne (192.168.2.5:8080)
+            └─ All HTTP/HTTPS proxy traffic -> WebOne (127.0.0.1:8080, or IP from /etc/webone.conf)
                                                  └─ Terminates TLS 1.2/1.3 & HTTP/2 -> HTTP/1.0
 ```
 
 ### Core Components Used in This Implementation
 | Component | Path | Size | Role |
 |---|---|---|---|
-| **PyBrowser** | `E:\data\python\pybrowser.py` (`$HOME/Downloads/pybrowser.py`) | `4367` lines (`155713` B) | Symbian client (`PyS60`), non-blocking `select` HTTP/1.0 proxy browser & multithreaded downloader |
-| **PC Proxy Wrapper** | `$HOME/Downloads/symbian_proxy.py` | `265` lines (`9125` B) | Relays HTTP/HTTPS to WebOne; runs `ffmpeg` media transcoding + `206` Range caching |
-| **WebOne** | `/usr/local/bin/webone` (`/etc/webone.conf`) | `0.19.0` | HTTPS/TLS termination & HTTP/1.0 downgrade proxy (`192.168.2.5:8080`) |
+| **PyBrowser** | `E:\data\python\pybrowser.py` (`./pybrowser.py`) | `4367` lines | Symbian client (`PyS60`), non-blocking `select` HTTP/1.0 proxy browser & multithreaded downloader |
+| **PC Proxy Wrapper** | `./symbian_proxy.py` | — | Relays HTTP/HTTPS to WebOne (auto-reads `/etc/webone.conf` or `127.0.0.1:8080`); runs `ffmpeg` + `206` Range caching |
+| **WebOne** | `/usr/local/bin/webone` (`/etc/webone.conf`) | `0.19.0` | HTTPS/TLS termination & HTTP/1.0 downgrade proxy (`github.com/atauenis/webone`) |
 | **SymbioLink** | `symdb` + `SymbioLink.sis` (`0xe7a3d601`) | `0.6.1` | USB/BT/Wi-Fi bridge exposing `chan.listen` reverse TCP tunneling |
-| **Launcher Script** | `$HOME/reverse_tether.sh` | `227` lines (`7151` B) | One-command startup/status/stop script on Ubuntu |
+| **Launcher Script** | `./reverse_tether.sh` | — | One-command startup/status/stop script on Linux |
 
 ---
 
 ## 2. Step-by-Step Replication Guide
 
 ### Step 1: Prepare the Symbian Phone
-1. **Install Python for S60 (`PyS60`):**
-   - **PyS60 1.4.5** (`E:\` or `C:\`) is required by SymbioLink (`0xe7a3d601`).
-   - **PyS60 2.0.0** (`PythonScriptShell`, `0x20022ee9`) is recommended for running `PyBrowser` because its OpenC socket implementation supports `select` + non-blocking `setblocking(0)`.
-2. **Install `SymbioLink.sis` on the Phone:**
-   - Obtain the SIS path from PC (`symdb sis-path`), transfer `SymbioLink.sis` to the phone, and install it.
-   - Start **SymbioLink** on the phone.
-   - *(Optional for Bluetooth tethering)*: Inside SymbioLink on the phone, enable Bluetooth listening (`Options → Bluetooth`) and pair the phone with the Ubuntu PC.
+1. **Allow high-capability / unsigned `.sis` packages (recommended):**
+   - SymbioLink (`SwEvent`, `AllFiles`, `PowerMgmt`, `TrustedUI`) and high-capability PyS60 shells require either a **hacked Symbian phone** (e.g. ROMPatcher+ `InstallServer` patch) or **DevCert signing**.
+2. **Install Python for S60 (`PyS60`):**
+   - **PyS60 1.4.5** is required by `SymbioLink.sis` (`https://github.com/manojanasuri16/SymbioLink/raw/main/phone/vendor/PythonForS60_1_4_5_3rdEd.sis`).
+   - **PyS60 2.0.0** (`Python_2.0.0.sis` + `PythonScriptShell` `0x20022ee9` + OpenC `pips`/`ssl` libs) is recommended for running `pybrowser.py` because its OpenC socket implementation supports `select` + non-blocking `setblocking(0)`. *(PyS60 1.4.5 callback fallback is also supported.)*
+3. **Install & Pair `SymbioLink.sis` on the Phone:**
+   - Locate the bundled SIS via `symdb sis-path`, transfer `SymbioLink.sis` to the phone via Bluetooth or Mass Storage (or `symdb install-app` if upgrading), and install it.
+   - Start **SymbioLink** on the phone (`0xe7a3d601`).
+   - Over **USB (`PC Suite` mode)**, SymbioLink trusts the cable automatically (`trusted (USB)`). Over **Bluetooth** (`Options → Bluetooth` on phone) or **Wi-Fi**, run `symdb -s bt:<PHONE_BT_MAC> pair` (or `symdb pair <ip>`) once.
 
-### Step 2: Prepare the Ubuntu PC
+### Step 2: Prepare the Linux PC
 
 #### A. Install SymbioLink CLI & USB udev Rules
 ```bash
@@ -71,11 +73,11 @@ sudo usermod -aG dialout "$USER"
    ```bash
    sudo apt update && sudo apt install -y ffmpeg
    ```
-2. Install **WebOne** (`0.19.0`) and ensure `/etc/webone.conf` has HTTP/1.0 + SSL proxy termination enabled:
+2. Install **WebOne** (`https://github.com/atauenis/webone`) and ensure `/etc/webone.conf` has HTTP/1.0 + SSL proxy termination enabled:
    ```ini
    [Server]
    Port=8080
-   IP=192.168.2.5
+   IP=127.0.0.1
    HideClientErrors=yes
    ConnectionTimeout=30
 
@@ -83,43 +85,47 @@ sudo usermod -aG dialout "$USER"
    SslEnable=yes
    AllowNonHttpsCONNECT=true
    ```
-   *(Tip: If using a VPN on PC that blocks LAN IP `192.168.2.5`, set `IP=127.0.0.1` in `/etc/webone.conf` and update `WEBONE_HOST = "127.0.0.1"` in `symbian_proxy.py`.)*
+   *(`symbian_proxy.py` and `reverse_tether.sh` automatically read `IP=` / `Port=` from `/etc/webone.conf` and fall back to `127.0.0.1:8080`, or you can override via `WEBONE_HOST` / `WEBONE_PORT` env vars.)*
 3. Start WebOne:
    ```bash
    sudo systemctl enable --now webone
    ```
 
-#### C. Deploy the Wrapper Proxy & PyBrowser
-1. Ensure `$HOME/Downloads/symbian_proxy.py` is configured to listen on `127.0.0.1:8081` and forward to WebOne (`192.168.2.5:8080`).
-2. Connect the Nokia 5233 via USB cable and choose **PC Suite** mode on the phone.
+#### C. Clone Repo & Push `pybrowser.py`
+1. Clone this repository:
+   ```bash
+   git clone https://github.com/aquif1402/pybrowser.git
+   cd pybrowser
+   ```
+2. Connect the phone via USB cable and choose **PC Suite** mode on the phone.
 3. Verify `symdb` sees the phone and push `pybrowser.py`:
    ```bash
    symdb devices
-   symdb -s usb:/dev/ttyACM1 push $HOME/Downloads/pybrowser.py E:\\data\\python\\pybrowser.py
+   symdb push pybrowser.py E:\\data\\python\\pybrowser.py
    ```
-   *(Replace `/dev/ttyACM1` with whichever ACM node `symdb devices` reports.)*
+   *(Pass `-s usb:/dev/ttyACM1` explicitly if multiple devices are attached.)*
 
 ### Step 3: Start the Reverse Tether Stack
-Run the helper script:
+Run the helper script from inside the repo:
 ```bash
-~/reverse_tether.sh
+./reverse_tether.sh
 ```
 Or manually:
 ```bash
 # 1. Start PC proxy wrapper
-python3 $HOME/Downloads/symbian_proxy.py
+python3 ./symbian_proxy.py
 
 # 2. Ensure the full SymbioLink app (not only boot symbiolinkd) is running on the phone
-symdb -s usb:/dev/ttyACM1 daemon app
+symdb daemon app
 
 # 3. Start reverse TCP tunnel (phone 127.0.0.1:8080 -> PC 127.0.0.1:8081)
-symdb -s usb:/dev/ttyACM1 reverse tcp:8080 tcp:127.0.0.1:8081 -v
+symdb reverse tcp:8080 tcp:127.0.0.1:8081 -v
 ```
 For **Bluetooth** instead of USB:
 ```bash
-~/reverse_tether.sh -s bt:<PHONE_BT_MAC>/1
+./reverse_tether.sh -s bt:<PHONE_BT_MAC>/1
 ```
-Then open **Python** (`Python2.0.0` / `PythonScriptShell`) on the Nokia 5233 and run **`e:pybrowser.py`**.
+Then open **Python** (`Python2.0.0` / `PythonScriptShell`) on the phone and run **`e:pybrowser.py`**.
 
 ---
 

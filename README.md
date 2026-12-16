@@ -18,7 +18,7 @@ Nokia 5233 (PyBrowser on PyS60 2.0.0 / 1.4.5)
        │
        ▼  symbian_proxy.py (PC 127.0.0.1:8081)
           ├─ /__nokia_media?... -> ffmpeg transcode (320px MPEG-4 SP + AAC / MP3) + 206 Range cache
-          └─ HTTP/HTTPS proxy   -> WebOne (192.168.2.5:8080, TLS 1.2/1.3 & HTTP/2 -> HTTP/1.0)
+          └─ HTTP/HTTPS proxy   -> WebOne (127.0.0.1:8080 or /etc/webone.conf, TLS 1.2/1.3 & HTTP/2 -> HTTP/1.0)
 ```
 
 ---

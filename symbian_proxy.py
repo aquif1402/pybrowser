@@ -19,10 +19,30 @@ import threading
 import time
 import urllib.parse
 
-LISTEN_HOST = "127.0.0.1"
-LISTEN_PORT = 8081
-WEBONE_HOST = "192.168.2.5"
-WEBONE_PORT = 8080
+def _detect_webone_target():
+    host = os.environ.get("WEBONE_HOST", "").strip()
+    port = os.environ.get("WEBONE_PORT", "").strip()
+    if not host or not port:
+        try:
+            with open("/etc/webone.conf", "r", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    s = line.strip()
+                    if not host and s.lower().startswith("ip="):
+                        v = s.split("=", 1)[1].strip()
+                        if v and v not in ("0.0.0.0", "::", "*"):
+                            host = v
+                    elif not port and s.lower().startswith("port="):
+                        v = s.split("=", 1)[1].strip()
+                        if v.isdigit():
+                            port = v
+        except OSError:
+            pass
+    return host or "127.0.0.1", int(port or "8080")
+
+
+LISTEN_HOST = os.environ.get("SYMBIAN_PROXY_HOST", "127.0.0.1")
+LISTEN_PORT = int(os.environ.get("SYMBIAN_PROXY_PORT", "8081"))
+WEBONE_HOST, WEBONE_PORT = _detect_webone_target()
 FFMPEG_TIMEOUT = 180
 CACHE_TTL_S = 1800
 _CACHE_LOCK = threading.Lock()
