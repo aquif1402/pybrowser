@@ -8,6 +8,7 @@
 import os
 import re
 import socket
+import struct
 import sys
 import time
 
@@ -25,6 +26,11 @@ try:
     import zlib
 except ImportError:
     zlib = None
+
+try:
+    import audio
+except ImportError:
+    audio = None
 
 try:
     import appuifw
@@ -51,6 +57,16 @@ MAX_AUTO_IMAGES = 10
 MAX_IMAGE_BYTES = 131072
 TIMEOUT_S = 18
 IMG_TIMEOUT_S = 6
+STREAM_SEG_DUR = 10
+MAX_STREAM_SEG_BYTES = 2097152
+STREAM_PRESETS = (
+    (u"BT Saver 240p", 240, 6, 9),
+    (u"Balanced 320p", 320, 8, 7),
+    (u"USB Smooth 320p", 320, 10, 6),
+)
+DEFAULT_STREAM_PRESET = 1
+AUDIO_EXTS = (".mp3", ".aac", ".m4a", ".wav", ".amr")
+VIDEO_EXTS = (".mp4", ".3gp", ".avi", ".wmv", ".mpeg", ".mpg", ".flv", ".ogv", ".webm", ".mkv", ".m4v")
 
 ZOOM_LEVELS = [11, 13, 15, 18, 22, 26]
 DEFAULT_ZOOM_IDX = 2  # 15px
@@ -745,14 +761,149 @@ def _is_media_link(url):
     u = _as_bytes(url).lower()
     _sch, _net, path = url_split(u)
     base = path.split("?", 1)[0]
-    for ext in (".mp4", ".3gp", ".avi", ".wmv", ".mpeg", ".mpg", ".flv", ".ogv", ".mp3", ".aac", ".m4a", ".wav"):
+    for ext in AUDIO_EXTS + VIDEO_EXTS:
         if base[-len(ext):] == ext:
             return 1
+    if base.find("/latest_version") >= 0:
+        return 1
     if base.find("/proxy/") >= 0:
         for tail in ("/merged", "/single", "/wmv", "/mpeg", "/avi", "/ogv", "/mjpeg", "/mp3", "/aac", "/raw"):
             if base[-len(tail):] == tail:
                 return 1
     return 0
+
+
+def _parse_json_flat(raw):
+    res = {}
+    if not raw:
+        return res
+    s = _as_bytes(raw).strip()
+    for m in re.finditer(r'"([A-Za-z0-9_]+)"\s*:\s*("(?:\\.|[^"])*"|true|false|null|-?\d+(?:\.\d+)?)', s):
+        k = m.group(1)
+        v = m.group(2)
+        if v[:1] == '"' and v[-1:] == '"':
+            res[k] = v[1:-1].replace('\\"', '"').replace('\\\\', '\\')
+        elif v == "true":
+            res[k] = 1
+        elif v == "false":
+            res[k] = 0
+        elif v == "null":
+            res[k] = None
+        elif v.find(".") >= 0:
+            try:
+                res[k] = float(v)
+            except Exception:
+                res[k] = 0.0
+        else:
+            try:
+                res[k] = int(v)
+            except Exception:
+                res[k] = 0
+    return res
+
+
+def _parse_pyv1(blob):
+    if not blob or len(blob) < 20 or blob[:4] != "PYV1":
+        return None
+    fps_x100, fw, fh, frame_cnt, audio_len, seg_ms = struct.unpack("<HHHHII", blob[4:20])
+    pos = 20
+    if pos + audio_len > len(blob):
+        return None
+    audio_bytes = blob[pos:pos + audio_len]
+    pos = pos + audio_len
+    frames = []
+    i = 0
+    while i < frame_cnt and pos + 4 <= len(blob):
+        flen = struct.unpack("<I", blob[pos:pos + 4])[0]
+        pos = pos + 4
+        if pos + flen > len(blob):
+            break
+        frames.append((pos, flen))
+        pos = pos + flen
+        i = i + 1
+    return {
+        "fps_x100": max(100, fps_x100),
+        "fw": fw,
+        "fh": fh,
+        "audio": audio_bytes,
+        "frames": frames,
+        "seg_ms": seg_ms,
+        "blob": blob,
+    }
+
+
+def _fmt_mmss(ms):
+    sec = max(0, int(ms / 1000))
+    m = int(sec / 60)
+    s = sec % 60
+    if m >= 60:
+        h = int(m / 60)
+        m = m % 60
+        return "%d:%02d:%02d" % (h, m, s)
+    return "%02d:%02d" % (m, s)
+
+
+def _stream_frame_tmp_path():
+    for d in ("D:\\pyb_stream", "C:\\Data\\pyb_stream", "E:\\data\\python\\pyb_stream"):
+        if os.path.exists(d[:3]):
+            try:
+                if not os.path.isdir(d):
+                    os.makedirs(d)
+                p = d + "\\f.jpg"
+                fh = open(p, "wb")
+                fh.close()
+                return p
+            except Exception:
+                pass
+    return "pyb_f.jpg"
+
+
+def _stream_audio_dir():
+    for d in ("E:\\data\\python\\pyb_stream", "C:\\Data\\pyb_stream"):
+        if os.path.exists(d[:3]):
+            try:
+                if not os.path.isdir(d):
+                    os.makedirs(d)
+                return d
+            except Exception:
+                pass
+    return "C:\\Data"
+
+
+def _scan_local_media():
+    dirs = ("E:\\Downloads", "E:\\Videos", "C:\\Data\\Downloads", "C:\\Data\\Videos", "E:\\Sounds", "E:\\Music")
+    exts = AUDIO_EXTS + VIDEO_EXTS
+    seen = {}
+    found = []
+    for d in dirs:
+        if not os.path.isdir(d):
+            continue
+        try:
+            names = os.listdir(d)
+        except Exception:
+            continue
+        for fn in names:
+            low = fn.lower()
+            ok = 0
+            for ext in exts:
+                if low[-len(ext):] == ext:
+                    ok = 1
+                    break
+            if not ok:
+                continue
+            full = d + "\\" + fn
+            low_full = full.lower()
+            if seen.has_key(low_full):
+                continue
+            seen[low_full] = 1
+            try:
+                st = os.stat(full)
+                found.append((st[8], full, fn, st[6]))
+            except Exception:
+                found.append((0, full, fn, 0))
+    found.sort()
+    found.reverse()
+    return found
 
 
 def _format_size(n):
@@ -2169,6 +2320,38 @@ class PyBrowser:
         self.dl_max_scroll = 0
         self.status_msg = u""
 
+        self.player_view = 0
+        self.pl_url = ""
+        self.pl_title = u"Media Player"
+        self.pl_local_audio = ""
+        self.pl_preset_idx = DEFAULT_STREAM_PRESET
+        self.pl_vol_pct = 80
+        self.pl_paused = 0
+        self.pl_loading = 0
+        self.pl_status = u""
+        self.pl_total_ms = 0
+        self.pl_total_segs = 0
+        self.pl_cur_seg = 0
+        self.pl_cur_data = None
+        self.pl_prefetch_seg = -1
+        self.pl_prefetch_data = None
+        self.pl_cur_dl = None
+        self.pl_prefetch_dl = None
+        self.pl_snd = None
+        self.pl_snd_unit = 0
+        self.pl_snd_ended = 0
+        self.pl_snd_started = 0
+        self.pl_vimg = None
+        self.pl_vimg_size = (0, 0)
+        self.pl_last_fidx = -1
+        self.pl_seg_t0 = 0.0
+        self.pl_pause_ms = 0
+        self.pl_last_ui_ms = -1
+        self._pl_timer = e32.Ao_timer()
+        self._pl_timer_on = 0
+        self._pl_jpg_path = ""
+        self._pl_audio_dir = ""
+
         self.tab = 0
         self.lock = e32.Ao_lock()
         self.img = None
@@ -2244,6 +2427,8 @@ class PyBrowser:
             )),
             (u"Download", (
                 (u"Downloads page", self.open_downloads_tab),
+                (u"Stream Video URL...", self.ask_stream_url),
+                (u"Play Downloaded Media...", self.open_local_media_picker),
                 (u"Download URL", self.ask_download_url),
                 (u"Download link #", self.ask_download_link),
                 (u"Max parallel DLs", self.ask_max_concurrent_dl),
@@ -2261,6 +2446,9 @@ class PyBrowser:
         if self._quitting:
             return
         try:
+            if self.player_view:
+                self._player_cleanup()
+                self.player_view = 0
             self.hist_view = 0
             self.tab = idx
             appuifw.app.screen = self.fullscreen and "full" or "normal"
@@ -2297,7 +2485,9 @@ class PyBrowser:
         try:
             old_w = self.canvas_w
             self._ensure_img()
-            if self.tab == 0:
+            if self.player_view:
+                self.draw_player()
+            elif self.tab == 0:
                 if self.canvas_w != old_w or not self.wrapped:
                     self._rewrap(keep_ratio=1)
                 self.draw_page()
@@ -2416,7 +2606,9 @@ class PyBrowser:
             _log_crash("on_redraw")
 
     def _redraw_active_tab(self):
-        if self.hist_view:
+        if self.player_view:
+            self.draw_player()
+        elif self.hist_view:
             self.draw_history_page()
         elif self.tab == 0:
             self.draw_page()
@@ -2924,10 +3116,7 @@ class PyBrowser:
                 dl.speed_bps = 0.0
                 self.draw_downloads_page()
             elif dl.state == "done" and dl.path:
-                try:
-                    appuifw.Content_handler().open(to_unicode(dl.path, "utf-8"))
-                except Exception, oe:
-                    appuifw.note(u"Open failed: %s" % to_unicode(str(oe), "utf-8"), "error")
+                self.open_downloaded_item(dl)
             else:
                 self._start_or_queue_dl(dl)
                 self._schedule_dl_ui()
@@ -3163,6 +3352,9 @@ class PyBrowser:
             _log_crash("on_canvas_event")
 
     def _handle_canvas_event(self, ev):
+        if self.player_view:
+            self._handle_player_event(ev)
+            return
         etype = ev.get("type")
         if ev.has_key("pos"):
             x, y = ev["pos"]
@@ -3510,7 +3702,8 @@ class PyBrowser:
                             self.img_url_cache[f["url"]] = decoded
                             self._apply_cached_img(f["url"], decoded)
                             self._rewrap(keep_ratio=1)
-                            self.draw_page()
+                            if not self.player_view and self.tab == 0 and not self.hist_view:
+                                self.draw_page()
                     except Exception, de:
                         self.img_errors[f["idx"]] = str(de)
                     self._img_fetcher = None
@@ -3549,6 +3742,8 @@ class PyBrowser:
         self.links_scroll_y = 0
         appuifw.app.title = self.cur_title[:32]
         self._rewrap(keep_ratio=0)
+        if self.player_view:
+            return
         if self.tab == 1:
             self.draw_links_page()
         else:
@@ -3583,6 +3778,7 @@ class PyBrowser:
 
     def open_media_choice(self, url, label=u""):
         choices = [
+            u"Stream Inside PyBrowser",
             u"Watch 3 min (Nokia MP4)",
             u"Watch 10 min (Nokia MP4)",
             u"Watch Full Video (Nokia MP4)",
@@ -3593,25 +3789,28 @@ class PyBrowser:
         pick = appuifw.popup_menu(choices, u"Play / Stream Video")
         if pick is None:
             return
-        if pick == 5:
+        if pick == 0:
+            self.play_stream_url(url, label or self.cur_title or u"Video Stream")
+            return
+        if pick == 6:
             self.download_url(url)
             return
         fmt = "mp4"
         dur = 180
         start = "0"
-        if pick == 0:
+        if pick == 1:
             dur = 180
-        elif pick == 1:
-            dur = 600
         elif pick == 2:
-            dur = 0
+            dur = 600
         elif pick == 3:
+            dur = 0
+        elif pick == 4:
             st = appuifw.query(u"Start time (MM:SS or sec):", "text", u"03:00")
             if st is None:
                 return
             start = st.encode("utf-8").strip() or "0"
             dur = 180
-        elif pick == 4:
+        elif pick == 5:
             fmt = "mp3"
             dur = 0
         title_u = self.cur_title or label or u"video"
@@ -3736,6 +3935,8 @@ class PyBrowser:
             u"Max parallel DLs: %s" % to_unicode(lim_lbl, "utf-8"),
             u"DL threads: %d" % self.dl_threads,
             u"Page Search / Form",
+            u"Stream Video URL...",
+            u"Play Downloaded Media...",
             u"Downloads page (%d)" % len(self.downloads),
             u"Download URL...",
             u"Page tab",
@@ -3763,6 +3964,10 @@ class PyBrowser:
             self.ask_dl_threads()
         elif sel == u"Page Search / Form":
             self.ask_page_form()
+        elif sel == u"Stream Video URL...":
+            self.ask_stream_url()
+        elif sel == u"Play Downloaded Media...":
+            self.open_local_media_picker()
         elif sel[:9] == u"Downloads":
             self.open_downloads_tab()
         elif sel == u"Download URL...":
@@ -3977,7 +4182,7 @@ class PyBrowser:
 
             self._dl_ui_ticks = self._dl_ui_ticks + 1
             should_draw = (not has_nb) or (self._dl_ui_ticks % 25 == 0) or notify_done or notify_err or started
-            if should_draw and not self.drag_active and not self.hist_view:
+            if should_draw and not self.drag_active and not self.hist_view and not self.player_view:
                 if self.tab == 0:
                     self.draw_page()
                 elif self.tab == 3:
@@ -4010,7 +4215,7 @@ class PyBrowser:
         self.downloads.append(dl)
         started = self._start_or_queue_dl(dl)
         self._schedule_dl_ui()
-        if not self.hist_view:
+        if not self.hist_view and not self.player_view:
             if self.tab == 3:
                 self.draw_downloads_page()
             elif self.tab == 0:
@@ -4036,7 +4241,7 @@ class PyBrowser:
             dl.adopt(sock, status, headers, rest, final_url)
             msg = u"DL #%d started in background" % dl.id
         self._schedule_dl_ui()
-        if not self.hist_view:
+        if not self.hist_view and not self.player_view:
             if self.tab == 3:
                 self.draw_downloads_page()
             elif self.tab == 0:
@@ -4206,6 +4411,9 @@ class PyBrowser:
             self.navigate(self.cur_url, push=0)
 
     def on_back_or_exit(self):
+        if self.player_view:
+            self.player_close()
+            return
         if self.hist_view:
             self.hist_view = 0
             self._redraw_active_tab()
@@ -4220,6 +4428,7 @@ class PyBrowser:
 
     def quit_app(self):
         self._quitting = 1
+        self._player_cleanup()
         try:
             self._dl_timer.cancel()
         except Exception:
@@ -4235,6 +4444,987 @@ class PyBrowser:
             pass
         self._clear_page_imgs()
         self.lock.signal()
+
+    # ------------------------------------------------------------------
+    # In-App Video / Audio Player & Local Media Support
+    # ------------------------------------------------------------------
+
+    def _ext_lower(self, path):
+        if not path:
+            return ""
+        base = os.path.basename(_as_bytes(path)).lower()
+        dot = base.rfind(".")
+        if dot >= 0:
+            return base[dot:]
+        return ""
+
+    def ask_stream_url(self):
+        default = to_unicode(self.cur_url or "http://", "utf-8")
+        res = appuifw.query(u"Stream Video URL:", "text", default)
+        if not res:
+            return
+        u = res.encode("utf-8").strip()
+        if u.find("://") < 0:
+            u = "http://" + u
+        self.play_stream_url(u, u"Video Stream")
+
+    def open_local_media_picker(self):
+        items = _scan_local_media()
+        if not items:
+            appuifw.note(u"No media in E:\\Downloads or E:\\Videos", "info")
+            return
+        labels = []
+        for _mt, _full, fn, sz in items:
+            labels.append(u"%s (%s)" % (
+                to_unicode(fn, "utf-8"),
+                to_unicode(_format_size(sz), "utf-8"),
+            ))
+        pick = appuifw.popup_menu(labels, u"Downloaded Media")
+        if pick is None:
+            return
+        _mt, full, fn, _sz = items[pick]
+        title_u = to_unicode(fn, "utf-8")
+        ext = self._ext_lower(full)
+        if ext in AUDIO_EXTS:
+            self.play_local_audio(full, title_u)
+        else:
+            self._open_local_video_choice(full, title_u)
+
+    def open_downloaded_item(self, dl):
+        path = dl.path
+        if not path or not os.path.exists(path):
+            appuifw.note(u"File not found on disk", "error")
+            return
+        title_u = to_unicode(os.path.basename(path or dl.fname), "utf-8")
+        ext = self._ext_lower(path)
+        if ext in AUDIO_EXTS:
+            self.play_local_audio(path, title_u)
+        elif ext in VIDEO_EXTS:
+            self._open_local_video_choice(path, title_u)
+        else:
+            try:
+                appuifw.Content_handler().open(to_unicode(path, "utf-8"))
+            except Exception, oe:
+                appuifw.note(u"Open failed: %s" % to_unicode(str(oe), "utf-8"), "error")
+
+    def _open_local_video_choice(self, path, title_u):
+        choices = [
+            u"Play in RealPlayer (Offline)",
+            u"Stream Inside PyBrowser (via PC)",
+        ]
+        pick = appuifw.popup_menu(choices, title_u[:28])
+        if pick is None:
+            return
+        if pick == 0:
+            try:
+                appuifw.Content_handler().open(to_unicode(path, "utf-8"))
+            except Exception, oe:
+                appuifw.note(u"RealPlayer failed: %s" % to_unicode(str(oe), "utf-8"), "error")
+            return
+        stream_url = self._upload_local_media_to_proxy(path, title_u)
+        if stream_url:
+            self.play_stream_url(stream_url, title_u)
+
+    def _upload_local_media_to_proxy(self, path, title_u=u"Local Video"):
+        self._player_cleanup()
+        self.player_view = 1
+        self.pl_title = title_u
+        self.pl_loading = 1
+        self.pl_status = u"Uploading to PC..."
+        self._ensure_img()
+        self.draw_player()
+        sock = None
+        fh = None
+        try:
+            try:
+                total_sz = os.path.getsize(path)
+                if total_sz <= 0:
+                    appuifw.note(u"Empty file", "error")
+                    self.player_close()
+                    return ""
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                try:
+                    sock.settimeout(60)
+                except Exception:
+                    pass
+                sock.connect((self.proxy_host, int(self.proxy_port)))
+                fname = os.path.basename(path)
+                hdr = (
+                    "POST http://%s:%d/__nokia_stream_upload?name=%s HTTP/1.0\r\n"
+                    "Host: %s:%d\r\n"
+                    "Content-Length: %d\r\n"
+                    "Connection: close\r\n\r\n"
+                    % (self.proxy_host, self.proxy_port, _url_quote(fname),
+                       self.proxy_host, self.proxy_port, total_sz)
+                )
+                sock.sendall(hdr)
+                fh = open(path, "rb")
+                sent = 0
+                last_draw = time.time()
+                while sent < total_sz and self.player_view and not self._quitting:
+                    blk = fh.read(32768)
+                    if not blk:
+                        break
+                    sock.sendall(blk)
+                    sent = sent + len(blk)
+                    now = time.time()
+                    if now - last_draw >= 0.4:
+                        pct = min(100, int((sent * 100.0) / max(1, total_sz)))
+                        self.pl_status = u"Uploading to PC: %d%% (%s)" % (
+                            pct, to_unicode(_format_size(sent), "utf-8")
+                        )
+                        self.draw_player()
+                        last_draw = now
+                    try:
+                        e32.ao_yield()
+                    except Exception:
+                        pass
+                if not self.player_view or self._quitting:
+                    return ""
+                self.pl_status = u"PC indexing video..."
+                self.draw_player()
+                chunks = []
+                while 1:
+                    rb = sock.recv(8192)
+                    if not rb:
+                        break
+                    chunks.append(rb)
+                raw_resp = "".join(chunks)
+                sep = raw_resp.find("\r\n\r\n")
+                if sep >= 0:
+                    body = raw_resp[sep + 4:]
+                else:
+                    body = raw_resp
+                meta = _parse_json_flat(body)
+                if meta.get("ok") and meta.get("url"):
+                    return _as_bytes(meta.get("url"))
+                err = meta.get("error") or "Upload rejected"
+                appuifw.note(u"Upload error: %s" % to_unicode(err, "utf-8"), "error")
+                self.player_close()
+                return ""
+            except Exception, e:
+                appuifw.note(u"Upload failed: %s" % to_unicode(str(e)[:50], "utf-8"), "error")
+                self.player_close()
+                return ""
+        finally:
+            if fh is not None:
+                try:
+                    fh.close()
+                except Exception:
+                    pass
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+
+    def _pl_stop_sound(self):
+        if self.pl_snd is not None:
+            try:
+                self.pl_snd.stop()
+            except Exception:
+                pass
+            try:
+                self.pl_snd.close()
+            except Exception:
+                pass
+            self.pl_snd = None
+        self.pl_snd_started = 0
+        self.pl_snd_ended = 0
+
+    def _pl_apply_volume(self):
+        if self.pl_vol_pct < 0:
+            self.pl_vol_pct = 0
+        if self.pl_vol_pct > 100:
+            self.pl_vol_pct = 100
+        if self.pl_snd is None:
+            return
+        try:
+            mx = self.pl_snd.max_volume()
+            if mx <= 0:
+                mx = 10
+            if self.pl_vol_pct == 0:
+                vol = 0
+            else:
+                vol = int((mx * self.pl_vol_pct + 50) / 100)
+                if vol < 1:
+                    vol = 1
+            self.pl_snd.set_volume(vol)
+        except Exception:
+            pass
+
+    def _pl_on_snd_cb(self, prev, cur, err):
+        try:
+            if err != 0:
+                self.pl_snd_ended = 1
+                return
+            if audio is not None and prev == audio.EPlaying and cur == audio.EOpen:
+                self.pl_snd_ended = 1
+        except Exception:
+            pass
+
+    def _pl_open_and_play_audio(self, path, expected_ms=0, seek_ms=0, start_play=1):
+        self._pl_stop_sound()
+        if audio is None or not path or not os.path.exists(path):
+            return 0
+        try:
+            self.pl_snd = audio.Sound.open(to_unicode(path, "utf-8"))
+            raw_dur = 0
+            try:
+                raw_dur = int(self.pl_snd.duration())
+            except Exception:
+                raw_dur = 0
+            # PyS60 audio.Sound returns microseconds on S60; handle ms fallback cleanly.
+            if expected_ms > 0:
+                self.pl_snd_unit = (raw_dur > expected_ms * 50) and 1000 or 1
+            else:
+                self.pl_snd_unit = (IN_S60 or raw_dur > 600000) and 1000 or 1
+                if raw_dur > 0:
+                    self.pl_total_ms = int(raw_dur / self.pl_snd_unit)
+            self._pl_apply_volume()
+            if seek_ms > 0:
+                try:
+                    self.pl_snd.set_position(int(seek_ms * self.pl_snd_unit))
+                except Exception:
+                    pass
+            self.pl_seg_t0 = time.time() - (seek_ms / 1000.0)
+            self.pl_pause_ms = seek_ms
+            if start_play:
+                self.pl_snd_ended = 0
+                self.pl_snd_started = 1
+                self.pl_snd.play(1, 0, self._pl_on_snd_cb)
+                self._pl_apply_volume()
+            return 1
+        except Exception:
+            self._pl_stop_sound()
+            return 0
+
+    def _pl_cancel_downloads(self):
+        if self.pl_cur_dl is not None:
+            try:
+                self.pl_cur_dl.cancel()
+            except Exception:
+                pass
+            self.pl_cur_dl = None
+        if self.pl_prefetch_dl is not None:
+            try:
+                self.pl_prefetch_dl.cancel()
+            except Exception:
+                pass
+            self.pl_prefetch_dl = None
+
+    def _pl_cancel_timer(self):
+        try:
+            self._pl_timer.cancel()
+        except Exception:
+            pass
+        self._pl_timer_on = 0
+
+    def _pl_schedule_timer(self, delay_s=0.06):
+        self._pl_cancel_timer()
+        if not self.player_view or self._quitting:
+            return
+        try:
+            self._pl_timer_on = 1
+            self._pl_timer.after(delay_s, self._pl_tick)
+        except Exception:
+            self._pl_timer_on = 0
+
+    def _player_cleanup(self):
+        self._pl_cancel_timer()
+        self._pl_stop_sound()
+        self._pl_cancel_downloads()
+        if self.pl_vimg is not None:
+            try:
+                if hasattr(self.pl_vimg, "close"):
+                    self.pl_vimg.close()
+            except Exception:
+                pass
+            self.pl_vimg = None
+        self.pl_vimg_size = (0, 0)
+        self.pl_cur_data = None
+        self.pl_prefetch_data = None
+        self.pl_prefetch_seg = -1
+        self.pl_local_audio = ""
+        self.pl_url = ""
+        self.pl_loading = 0
+        self.pl_paused = 0
+        self.pl_last_fidx = -1
+        self.pl_last_ui_ms = -1
+
+    def player_close(self):
+        self._player_cleanup()
+        self.player_view = 0
+        if not self._quitting:
+            try:
+                appuifw.app.screen = self.fullscreen and "full" or "normal"
+            except Exception:
+                pass
+            self.on_resize()
+
+    def play_local_audio(self, path, title=u"Audio"):
+        self._player_cleanup()
+        self.player_view = 1
+        self.pl_local_audio = path
+        self.pl_title = to_unicode(title or os.path.basename(path), "utf-8")
+        self.pl_paused = 0
+        self.pl_loading = 0
+        self.pl_total_ms = 0
+        self.pl_status = u"Offline Audio"
+        self._ensure_img()
+        ok = self._pl_open_and_play_audio(path, expected_ms=0, seek_ms=0, start_play=1)
+        if not ok:
+            self.pl_status = u"Cannot play audio file"
+            self.pl_paused = 1
+        self.draw_player()
+        if ok:
+            self._pl_schedule_timer(0.2)
+
+    def play_stream_url(self, url, title=u"Video Stream"):
+        self._player_cleanup()
+        self.player_view = 1
+        self.pl_url = _unwrap_ddg_url(_as_bytes(url))
+        self.pl_title = to_unicode(title or u"Video Stream", "utf-8")
+        self.pl_paused = 0
+        self.pl_loading = 1
+        self.pl_status = u"Probing video on PC..."
+        self.pl_total_ms = 0
+        self.pl_total_segs = 0
+        self.pl_cur_seg = 0
+        self._pl_jpg_path = _stream_frame_tmp_path()
+        self._pl_audio_dir = _stream_audio_dir()
+        self._ensure_img()
+        self.draw_player()
+
+        info_url = (
+            "http://%s:%d/__nokia_stream_info?url=%s&seg_dur=%d"
+            % (self.proxy_host, self.proxy_port, _url_quote(self.pl_url), STREAM_SEG_DUR)
+        )
+        sock = None
+        try:
+            try:
+                sock, status, headers, rest, _final = http_open(
+                    info_url, self.proxy_host, self.proxy_port, accept_gzip=0
+                )
+                body = read_body_bytes(sock, headers, rest, 32768)
+            except Exception, e:
+                self.pl_loading = 0
+                self.pl_status = u"Probe error: %s" % to_unicode(str(e)[:40], "utf-8")
+                self.draw_player()
+                return
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+
+        if not self.player_view or self._quitting:
+            return
+        meta = _parse_json_flat(body)
+        if not meta.get("ok"):
+            err = meta.get("error") or ("HTTP %d" % status)
+            self.pl_loading = 0
+            self.pl_status = u"Error: %s" % to_unicode(err[:42], "utf-8")
+            self.draw_player()
+            return
+        self.pl_total_ms = int(meta.get("duration_ms") or 0)
+        self.pl_total_segs = int(meta.get("total_segs") or 0)
+        if self.pl_total_segs == 0 and self.pl_total_ms > 0:
+            seg_ms = STREAM_SEG_DUR * 1000
+            self.pl_total_segs = int((self.pl_total_ms + seg_ms - 1) / seg_ms)
+        self._pl_load_seg(0, seek_in_seg_ms=0)
+
+    def _pl_seg_url(self, seg_idx):
+        _pname, pw, pf, pq = STREAM_PRESETS[self.pl_preset_idx]
+        return (
+            "http://%s:%d/__nokia_stream_seg?url=%s&seg=%d&seg_dur=%d&fps=%d&w=%d&q=%d&prefetch=1"
+            % (self.proxy_host, self.proxy_port, _url_quote(self.pl_url),
+               seg_idx, STREAM_SEG_DUR, pf, pw, pq)
+        )
+
+    def _pl_start_dl(self, url):
+        dl = BgDownload(0, url, self.proxy_host, self.proxy_port, auto_open=0)
+        dl.mem_mode = 1
+        dl.mem_chunks = []
+        dl.max_mem = MAX_STREAM_SEG_BYTES
+        dl.start()
+        return dl
+
+    def _pl_load_seg(self, seg_idx, seek_in_seg_ms=0):
+        self._pl_stop_sound()
+        if self.pl_cur_dl is not None:
+            try:
+                self.pl_cur_dl.cancel()
+            except Exception:
+                pass
+            self.pl_cur_dl = None
+        self.pl_cur_seg = seg_idx
+        self.pl_pending_seek_ms = max(0, int(seek_in_seg_ms))
+        if self.pl_prefetch_seg == seg_idx and self.pl_prefetch_data is not None:
+            data = self.pl_prefetch_data
+            self.pl_prefetch_data = None
+            self.pl_prefetch_seg = -1
+            self._pl_activate_seg(seg_idx, data, self.pl_pending_seek_ms)
+            return
+        if self.pl_prefetch_seg == seg_idx and self.pl_prefetch_dl is not None:
+            self.pl_cur_dl = self.pl_prefetch_dl
+            self.pl_prefetch_dl = None
+            self.pl_prefetch_seg = -1
+        else:
+            self.pl_cur_dl = self._pl_start_dl(self._pl_seg_url(seg_idx))
+        self.pl_cur_data = None
+        self.pl_loading = 1
+        self.pl_status = u"Buffering seg %d..." % (seg_idx + 1)
+        self.draw_player()
+        self._pl_schedule_timer(0.05)
+
+    def _pl_start_prefetch(self, next_seg):
+        if self.pl_total_segs > 0 and next_seg >= self.pl_total_segs:
+            return
+        if self.pl_prefetch_seg == next_seg and (
+            self.pl_prefetch_data is not None or self.pl_prefetch_dl is not None
+        ):
+            return
+        if self.pl_prefetch_dl is not None:
+            try:
+                self.pl_prefetch_dl.cancel()
+            except Exception:
+                pass
+            self.pl_prefetch_dl = None
+        self.pl_prefetch_data = None
+        self.pl_prefetch_seg = next_seg
+        self.pl_prefetch_dl = self._pl_start_dl(self._pl_seg_url(next_seg))
+
+    def _pl_render_frame(self, parsed, fidx):
+        frames = parsed.get("frames")
+        if not frames:
+            return
+        if fidx < 0:
+            fidx = 0
+        if fidx >= len(frames):
+            fidx = len(frames) - 1
+        if fidx == self.pl_last_fidx:
+            return
+        off, flen = frames[fidx]
+        jpg_bytes = parsed["blob"][off:off + flen]
+        fw = parsed["fw"]
+        fh = parsed["fh"]
+        try:
+            out = open(self._pl_jpg_path, "wb")
+            try:
+                out.write(jpg_bytes)
+            finally:
+                out.close()
+            if self.pl_vimg is None or self.pl_vimg_size != (fw, fh):
+                if self.pl_vimg is not None and hasattr(self.pl_vimg, "close"):
+                    try:
+                        self.pl_vimg.close()
+                    except Exception:
+                        pass
+                self.pl_vimg = graphics.Image.new((fw, fh), mode="RGB16")
+                self.pl_vimg_size = (fw, fh)
+            self.pl_vimg.load(to_unicode(self._pl_jpg_path, "utf-8"))
+            self.pl_last_fidx = fidx
+        except Exception:
+            pass
+
+    def _pl_activate_seg(self, seg_idx, parsed, seek_in_seg_ms=0):
+        self.pl_cur_seg = seg_idx
+        self.pl_cur_data = parsed
+        self.pl_loading = 0
+        self.pl_status = u""
+        self.pl_last_fidx = -1
+        seg_ms = max(1000, int(parsed.get("seg_ms") or (STREAM_SEG_DUR * 1000)))
+        if seek_in_seg_ms >= seg_ms:
+            seek_in_seg_ms = max(0, seg_ms - 250)
+        fidx = int((seek_in_seg_ms * parsed["fps_x100"]) / 100000)
+        self._pl_render_frame(parsed, fidx)
+
+        audio_bytes = parsed.get("audio") or ""
+        if audio_bytes:
+            apath = os.path.join(self._pl_audio_dir, "pyv_a_%d.mp3" % (seg_idx % 2))
+            try:
+                afh = open(apath, "wb")
+                try:
+                    afh.write(audio_bytes)
+                finally:
+                    afh.close()
+                self._pl_open_and_play_audio(
+                    apath, expected_ms=seg_ms, seek_ms=seek_in_seg_ms,
+                    start_play=(not self.pl_paused)
+                )
+            except Exception:
+                self.pl_seg_t0 = time.time() - (seek_in_seg_ms / 1000.0)
+                self.pl_pause_ms = seek_in_seg_ms
+        else:
+            self.pl_seg_t0 = time.time() - (seek_in_seg_ms / 1000.0)
+            self.pl_pause_ms = seek_in_seg_ms
+
+        self.draw_player()
+        self._pl_start_prefetch(seg_idx + 1)
+        if (not self.pl_paused) or (self.pl_prefetch_dl is not None):
+            self._pl_schedule_timer(0.06)
+
+    def _pl_cur_pos_in_seg_ms(self):
+        if self.pl_paused:
+            return self.pl_pause_ms
+        if self.pl_snd is not None and self.pl_snd_unit > 0:
+            try:
+                p = int(self.pl_snd.current_position())
+                if p >= 0:
+                    return int(p / self.pl_snd_unit)
+            except Exception:
+                pass
+        return max(0, int((time.time() - self.pl_seg_t0) * 1000))
+
+    def _pl_pump_dl(self, dl, max_steps=6):
+        if dl is None:
+            return 0
+        for _i in range(max_steps):
+            if dl.state in ("done", "error", "cancelled", "paused"):
+                break
+            if not dl.poll_step():
+                break
+        return dl.state in ("done", "error")
+
+    def _pl_tick(self):
+        self._pl_timer_on = 0
+        if not self.player_view or self._quitting:
+            return
+        try:
+            # 1. Poll active segment download
+            if self.pl_cur_dl is not None:
+                self._pl_pump_dl(self.pl_cur_dl, max_steps=8)
+                if self.pl_cur_dl.state == "done":
+                    blob = "".join(self.pl_cur_dl.mem_chunks)
+                    self.pl_cur_dl = None
+                    parsed = _parse_pyv1(blob)
+                    if parsed is None:
+                        self.pl_loading = 0
+                        self.pl_status = u"Invalid stream segment"
+                        self.draw_player()
+                        return
+                    self._pl_activate_seg(self.pl_cur_seg, parsed, getattr(self, "pl_pending_seek_ms", 0))
+                    return
+                if self.pl_cur_dl.state == "error":
+                    err = self.pl_cur_dl.err or "download error"
+                    self.pl_cur_dl = None
+                    self.pl_loading = 0
+                    self.pl_status = u"Stream error: %s" % to_unicode(err[:36], "utf-8")
+                    self.draw_player()
+                    return
+                if self.pl_cur_dl.written > 0:
+                    self.pl_status = u"Buffering seg %d (%s)..." % (
+                        self.pl_cur_seg + 1,
+                        to_unicode(_format_size(self.pl_cur_dl.written), "utf-8"),
+                    )
+                    self.draw_player()
+                self._pl_schedule_timer(0.06)
+                return
+
+            # 2. Poll prefetch segment download in background
+            if self.pl_prefetch_dl is not None:
+                self._pl_pump_dl(self.pl_prefetch_dl, max_steps=4)
+                if self.pl_prefetch_dl.state == "done":
+                    blob = "".join(self.pl_prefetch_dl.mem_chunks)
+                    self.pl_prefetch_dl = None
+                    self.pl_prefetch_data = _parse_pyv1(blob)
+                elif self.pl_prefetch_dl.state == "error":
+                    self.pl_prefetch_dl = None
+
+            # 3. Local offline audio mode
+            if self.pl_local_audio:
+                pos_ms = self._pl_cur_pos_in_seg_ms()
+                if not self.pl_paused and (
+                    self.pl_snd_ended or (self.pl_total_ms > 0 and pos_ms >= self.pl_total_ms - 80)
+                ):
+                    self._pl_stop_sound()
+                    self.pl_paused = 1
+                    self.pl_pause_ms = self.pl_total_ms
+                    self.pl_status = u"Finished"
+                    self.draw_player()
+                    return
+                sec = int(pos_ms / 1000)
+                if sec != self.pl_last_ui_ms:
+                    self.pl_last_ui_ms = sec
+                    self.draw_player()
+                if not self.pl_paused:
+                    self._pl_schedule_timer(0.25)
+                return
+
+            # 4. Streaming video mode A/V frame sync
+            if self.pl_paused or self.pl_cur_data is None:
+                if self.pl_prefetch_dl is not None:
+                    self._pl_schedule_timer(0.10)
+                return
+
+            pos_ms = self._pl_cur_pos_in_seg_ms()
+            seg_ms = max(1000, int(self.pl_cur_data.get("seg_ms") or (STREAM_SEG_DUR * 1000)))
+            if self.pl_snd_ended or pos_ms >= seg_ms - 80:
+                next_seg = self.pl_cur_seg + 1
+                if self.pl_total_segs > 0 and next_seg >= self.pl_total_segs:
+                    self._pl_stop_sound()
+                    self.pl_paused = 1
+                    self.pl_pause_ms = seg_ms
+                    self.pl_status = u"Finished"
+                    self.draw_player()
+                    return
+                self._pl_load_seg(next_seg, 0)
+                return
+
+            fidx = int((pos_ms * self.pl_cur_data["fps_x100"]) / 100000)
+            need_draw = 0
+            if fidx != self.pl_last_fidx:
+                self._pl_render_frame(self.pl_cur_data, fidx)
+                need_draw = 1
+            sec = int(pos_ms / 1000)
+            if sec != self.pl_last_ui_ms:
+                self.pl_last_ui_ms = sec
+                need_draw = 1
+            if need_draw:
+                self.draw_player()
+            self._pl_schedule_timer(0.06)
+        except Exception:
+            _log_crash("_pl_tick")
+
+    def pl_toggle_pause(self):
+        if self.pl_loading:
+            return
+        if self.pl_paused:
+            self.pl_paused = 0
+            self.pl_status = self.pl_local_audio and u"Offline Audio" or u""
+            resume_ms = self.pl_pause_ms
+            if self.pl_local_audio:
+                self._pl_open_and_play_audio(
+                    self.pl_local_audio, expected_ms=0, seek_ms=resume_ms, start_play=1
+                )
+            elif self.pl_cur_data is not None:
+                seg_ms = max(1000, int(self.pl_cur_data.get("seg_ms") or (STREAM_SEG_DUR * 1000)))
+                if resume_ms >= seg_ms - 100:
+                    resume_ms = 0
+                apath = os.path.join(self._pl_audio_dir, "pyv_a_%d.mp3" % (self.pl_cur_seg % 2))
+                if os.path.exists(apath):
+                    self._pl_open_and_play_audio(apath, expected_ms=seg_ms, seek_ms=resume_ms, start_play=1)
+                else:
+                    self.pl_seg_t0 = time.time() - (resume_ms / 1000.0)
+            self.draw_player()
+            self._pl_schedule_timer(self.pl_local_audio and 0.25 or 0.06)
+        else:
+            self.pl_pause_ms = self._pl_cur_pos_in_seg_ms()
+            self.pl_paused = 1
+            self._pl_stop_sound()
+            self.draw_player()
+
+    def _pl_global_pos_ms(self):
+        if self.pl_local_audio:
+            return self._pl_cur_pos_in_seg_ms()
+        return self.pl_cur_seg * STREAM_SEG_DUR * 1000 + self._pl_cur_pos_in_seg_ms()
+
+    def pl_seek_abs_ms(self, target_ms):
+        if target_ms < 0:
+            target_ms = 0
+        if self.pl_total_ms > 0 and target_ms > self.pl_total_ms:
+            target_ms = max(0, self.pl_total_ms - 500)
+        if self.pl_local_audio:
+            self.pl_pause_ms = int(target_ms)
+            if not self.pl_paused:
+                self._pl_open_and_play_audio(
+                    self.pl_local_audio, expected_ms=0, seek_ms=self.pl_pause_ms, start_play=1
+                )
+                self._pl_schedule_timer(0.25)
+            self.draw_player()
+            return
+        if not self.pl_url:
+            return
+        seg_ms = STREAM_SEG_DUR * 1000
+        new_seg = int(target_ms / seg_ms)
+        if self.pl_total_segs > 0 and new_seg >= self.pl_total_segs:
+            new_seg = self.pl_total_segs - 1
+        in_seg_ms = int(target_ms - new_seg * seg_ms)
+        if new_seg == self.pl_cur_seg and self.pl_cur_data is not None and not self.pl_loading:
+            self.pl_pause_ms = in_seg_ms
+            self.pl_last_fidx = -1
+            fidx = int((in_seg_ms * self.pl_cur_data["fps_x100"]) / 100000)
+            self._pl_render_frame(self.pl_cur_data, fidx)
+            if not self.pl_paused:
+                apath = os.path.join(self._pl_audio_dir, "pyv_a_%d.mp3" % (new_seg % 2))
+                cseg_ms = max(1000, int(self.pl_cur_data.get("seg_ms") or seg_ms))
+                if os.path.exists(apath):
+                    self._pl_open_and_play_audio(apath, expected_ms=cseg_ms, seek_ms=in_seg_ms, start_play=1)
+                else:
+                    self.pl_seg_t0 = time.time() - (in_seg_ms / 1000.0)
+                self._pl_schedule_timer(0.06)
+            self.draw_player()
+        else:
+            if self.pl_prefetch_seg != new_seg:
+                if self.pl_prefetch_dl is not None:
+                    try:
+                        self.pl_prefetch_dl.cancel()
+                    except Exception:
+                        pass
+                    self.pl_prefetch_dl = None
+                self.pl_prefetch_data = None
+                self.pl_prefetch_seg = -1
+            self._pl_load_seg(new_seg, in_seg_ms)
+
+    def pl_seek_ms(self, delta_ms):
+        self.pl_seek_abs_ms(self._pl_global_pos_ms() + delta_ms)
+
+    def pl_adjust_volume(self, delta_pct):
+        self.pl_vol_pct = max(0, min(100, self.pl_vol_pct + delta_pct))
+        self._pl_apply_volume()
+        self.draw_player()
+
+    def pl_cycle_quality(self):
+        if self.pl_local_audio or not self.pl_url:
+            return
+        cur_global = self._pl_global_pos_ms()
+        self.pl_preset_idx = (self.pl_preset_idx + 1) % len(STREAM_PRESETS)
+        if self.pl_prefetch_dl is not None:
+            try:
+                self.pl_prefetch_dl.cancel()
+            except Exception:
+                pass
+            self.pl_prefetch_dl = None
+        self.pl_prefetch_data = None
+        self.pl_prefetch_seg = -1
+        seg_ms = STREAM_SEG_DUR * 1000
+        new_seg = int(cur_global / seg_ms)
+        in_seg_ms = int(cur_global - new_seg * seg_ms)
+        self._pl_load_seg(new_seg, in_seg_ms)
+
+    def _pl_preset_short_label(self):
+        if self.pl_local_audio:
+            return self.fullscreen and u"NORM" or u"FULL"
+        if self.pl_preset_idx == 0:
+            return u"240p"
+        if self.pl_preset_idx == 1:
+            return u"320p"
+        return u"USB"
+
+    def draw_player(self):
+        if self._quitting or self.canvas is None or not self.player_view:
+            return
+        self._ensure_img()
+        img = self.img
+        w = self.canvas_w
+        h = self.canvas_h
+        top_h = 26
+        ctrl_h = 68
+        vid_top = top_h
+        vid_bot = max(vid_top + 40, h - ctrl_h)
+        vid_h = vid_bot - vid_top
+
+        img.clear(0x0f172a)
+
+        # Top HUD bar
+        img.rectangle((0, 0, w, top_h), fill=0x1e293b)
+        img.line((0, top_h - 1, w, top_h - 1), outline=0x334155)
+        f_top = ("normal", 13)
+        f_sm = ("normal", 11)
+        x_w = 28
+        full_w = 42
+        vol_txt = u"V:%d%%" % self.pl_vol_pct
+        vol_w = self._measure_w(vol_txt, f_sm) + 8
+        right_start = w - x_w - full_w - vol_w
+        title_max_px = max(60, right_start - 10)
+        t_u = self.pl_title or u"Player"
+        if self._measure_w(t_u, f_top) > title_max_px:
+            while len(t_u) > 3 and self._measure_w(t_u + u"...", f_top) > title_max_px:
+                t_u = t_u[:-1]
+            t_u = t_u + u"..."
+        img.text((6, 18), t_u, fill=0xf8fafc, font=f_top)
+        img.text((right_start + 2, 18), vol_txt, fill=0x93c5fd, font=f_sm)
+
+        fx0 = w - x_w - full_w
+        img.rectangle((fx0 + 1, 3, fx0 + full_w - 2, top_h - 3), fill=0x334155, outline=0x475569)
+        flbl = self.fullscreen and u"NORM" or u"FULL"
+        fw_px = self._measure_w(flbl, f_sm)
+        img.text((fx0 + max(2, (full_w - fw_px) / 2), 18), flbl, fill=0xffffff, font=f_sm)
+
+        xx0 = w - x_w
+        img.rectangle((xx0 + 1, 3, w - 2, top_h - 3), fill=0x991b1b, outline=0xdc2626)
+        xw_px = self._measure_w(u"X", f_sm)
+        img.text((xx0 + max(2, (x_w - xw_px) / 2), 18), u"X", fill=0xffffff, font=f_sm)
+
+        # Video viewport or offline audio card
+        if self.pl_local_audio:
+            card_top = vid_top + max(10, (vid_h - 140) / 2)
+            img.rectangle((14, card_top, w - 14, card_top + 140), fill=0x1e293b, outline=0x3b82f6)
+            lbl1 = self.pl_paused and u"OFFLINE AUDIO (PAUSED)" or u"OFFLINE AUDIO (PLAYING)"
+            lw1 = self._measure_w(lbl1, f_sm)
+            img.text((max(20, (w - lw1) / 2), card_top + 28), lbl1, fill=0x60a5fa, font=f_sm)
+            pos_ms = self._pl_cur_pos_in_seg_ms()
+            tm_u = u"%s / %s" % (
+                to_unicode(_fmt_mmss(pos_ms), "utf-8"),
+                to_unicode(self.pl_total_ms > 0 and _fmt_mmss(self.pl_total_ms) or "--:--", "utf-8"),
+            )
+            f_big = ("normal", 18)
+            tw = self._measure_w(tm_u, f_big)
+            img.text((max(20, (w - tw) / 2), card_top + 72), tm_u, fill=0xffffff, font=f_big)
+            vw_u = u"Volume: %d%%" % self.pl_vol_pct
+            vw_px = self._measure_w(vw_u, f_top)
+            img.text((max(20, (w - vw_px) / 2), card_top + 110), vw_u, fill=0x93c5fd, font=f_top)
+        elif self.pl_vimg is not None and self.pl_vimg_size[0] > 0 and self.pl_vimg_size[1] > 0:
+            vw0, vh0 = self.pl_vimg_size
+            if vw0 <= w and vh0 <= vid_h and not self.fullscreen:
+                dw, dh = vw0, vh0
+            else:
+                dw = w
+                dh = max(1, int(vh0 * 1.0 * w / vw0))
+                if dh > vid_h:
+                    dh = vid_h
+                    dw = max(1, int(vw0 * 1.0 * vid_h / vh0))
+            vx = max(0, int((w - dw) / 2))
+            vy = vid_top + max(0, int((vid_h - dh) / 2))
+            if dw == vw0 and dh == vh0:
+                try:
+                    img.blit(self.pl_vimg, target=(vx, vy))
+                except Exception:
+                    pass
+            else:
+                try:
+                    img.blit(self.pl_vimg, target=(vx, vy, vx + dw, vy + dh), scale=1)
+                except Exception:
+                    vx2 = max(0, int((w - vw0) / 2))
+                    vy2 = vid_top + max(0, int((vid_h - vh0) / 2))
+                    try:
+                        img.blit(self.pl_vimg, target=(vx2, vy2))
+                    except Exception:
+                        pass
+
+        # Overlay status pill
+        if self.pl_status:
+            st_u = self.pl_status[:44]
+            sw = min(w - 16, self._measure_w(st_u, f_sm) + 16)
+            sx0 = max(8, int((w - sw) / 2))
+            sy0 = vid_bot - 26
+            img.rectangle((sx0, sy0, sx0 + sw, vid_bot - 4), fill=0x000000, outline=0x475569)
+            img.text((sx0 + 8, vid_bot - 10), st_u, fill=0xfef08a, font=f_sm)
+
+        # Controls bar: Row 1 = Timeline scrub (24px), Row 2 = 6 buttons (44px)
+        img.rectangle((0, vid_bot, w, h), fill=0x1e293b)
+        img.line((0, vid_bot, w, vid_bot), outline=0x334155)
+
+        cur_ms = self._pl_global_pos_ms()
+        tot_ms = self.pl_total_ms
+        t_left = to_unicode(_fmt_mmss(cur_ms), "utf-8")
+        t_right = to_unicode(tot_ms > 0 and _fmt_mmss(tot_ms) or "--:--", "utf-8")
+        img.text((6, vid_bot + 16), t_left, fill=0xe2e8f0, font=f_sm)
+        rw = self._measure_w(t_right, f_sm)
+        img.text((w - rw - 6, vid_bot + 16), t_right, fill=0xe2e8f0, font=f_sm)
+
+        bar_x0 = self._measure_w(t_left, f_sm) + 12
+        bar_x1 = max(bar_x0 + 20, w - rw - 12)
+        bar_y0 = vid_bot + 7
+        bar_y1 = vid_bot + 17
+        img.rectangle((bar_x0, bar_y0, bar_x1, bar_y1), fill=0x334155, outline=0x475569)
+        if tot_ms > 0:
+            frac = min(1.0, max(0.0, cur_ms * 1.0 / tot_ms))
+            fill_x = bar_x0 + int((bar_x1 - bar_x0) * frac)
+            if fill_x > bar_x0:
+                img.rectangle((bar_x0, bar_y0, fill_x, bar_y1), fill=0x3b82f6)
+
+        btn_y0 = vid_bot + 24
+        btn_y1 = h - 2
+        btns = [
+            (u"<<10s", 0x334155),
+            (self.pl_paused and u"PLAY" or u"PAUSE", self.pl_paused and 0x15803d or 0x1d4ed8),
+            (u"10s>>", 0x334155),
+            (u"V-", 0x334155),
+            (u"V+", 0x334155),
+            (self._pl_preset_short_label(), 0x0f766e),
+        ]
+        f_btn = ("normal", 12)
+        n_btns = len(btns)
+        bi = 0
+        while bi < n_btns:
+            bx0 = int(bi * w / n_btns) + 1
+            bx1 = int((bi + 1) * w / n_btns) - 1
+            lbl, bg = btns[bi]
+            img.rectangle((bx0, btn_y0, bx1, btn_y1), fill=bg, outline=0x64748b)
+            lw = self._measure_w(lbl, f_btn)
+            lx = bx0 + max(2, int((bx1 - bx0 - lw) / 2))
+            ly = btn_y0 + int((btn_y1 - btn_y0 + 10) / 2)
+            img.text((lx, ly), lbl, fill=0xffffff, font=f_btn)
+            bi = bi + 1
+
+        self.canvas.blit(img)
+
+    def _tap_player(self, x, y):
+        w = self.canvas_w
+        h = self.canvas_h
+        top_h = 26
+        ctrl_h = 68
+        vid_bot = max(top_h + 40, h - ctrl_h)
+        if y < top_h:
+            x_w = 28
+            full_w = 42
+            if x >= w - x_w:
+                self.player_close()
+            elif x >= w - x_w - full_w:
+                self.toggle_fullscreen()
+            else:
+                self.pl_cycle_quality()
+            return
+        if y < vid_bot:
+            if not self.pl_loading:
+                self.pl_toggle_pause()
+            return
+        if y < vid_bot + 24:
+            if self.pl_total_ms > 0:
+                f_sm = ("normal", 11)
+                bar_x0 = self._measure_w(u"00:00", f_sm) + 12
+                bar_x1 = max(bar_x0 + 20, w - self._measure_w(u"00:00", f_sm) - 12)
+                frac = (x - bar_x0) * 1.0 / max(1, bar_x1 - bar_x0)
+                frac = max(0.0, min(1.0, frac))
+                self.pl_seek_abs_ms(int(self.pl_total_ms * frac))
+            return
+        idx = int(x * 6 / max(1, w))
+        if idx == 0:
+            self.pl_seek_ms(-10000)
+        elif idx == 1:
+            self.pl_toggle_pause()
+        elif idx == 2:
+            self.pl_seek_ms(10000)
+        elif idx == 3:
+            self.pl_adjust_volume(-10)
+        elif idx == 4:
+            self.pl_adjust_volume(10)
+        elif idx == 5:
+            if self.pl_local_audio:
+                self.toggle_fullscreen()
+            else:
+                self.pl_cycle_quality()
+
+    def _handle_player_event(self, ev):
+        etype = ev.get("type")
+        if ev.has_key("pos"):
+            x, y = ev["pos"]
+            if etype == PTR_DOWN:
+                self.drag_start_y = y
+                return
+            if etype == PTR_UP:
+                self._tap_player(x, y)
+                return
+            return
+        if etype == appuifw.EEventKey:
+            kc = ev.get("keycode")
+            if kc in (key_codes.EKeySelect, ord(" "), ord("5")):
+                self.pl_toggle_pause()
+            elif kc in (key_codes.EKeyLeftArrow, ord("4")):
+                self.pl_seek_ms(-10000)
+            elif kc in (key_codes.EKeyRightArrow, ord("6")):
+                self.pl_seek_ms(10000)
+            elif kc in (key_codes.EKeyIncVolume, key_codes.EKeyUpArrow, ord("2")):
+                self.pl_adjust_volume(10)
+            elif kc in (key_codes.EKeyDecVolume, key_codes.EKeyDownArrow, ord("8")):
+                self.pl_adjust_volume(-10)
+            elif kc == ord("0"):
+                self.toggle_fullscreen()
+            elif kc in (ord("#"), ord("q"), ord("Q")):
+                self.pl_cycle_quality()
 
     def _stream_to_disk(self, sock, headers, rest, final_url):
         fname = _guess_filename(final_url, headers)
@@ -4362,12 +5552,34 @@ class PyBrowser:
                 )
                 if _is_download_response(final_url, headers):
                     fname = _guess_filename(final_url, headers)
+                    ctype_low = headers.get("content-type", "").lower()
+                    is_av = (ctype_low[:6] in ("video/", "audio/") or _is_media_link(final_url))
                     clen = None
                     if headers.get("content-length"):
                         try:
                             clen = int(headers.get("content-length"))
                         except Exception:
                             clen = None
+                    if is_av:
+                        pick = appuifw.popup_menu([
+                            u"Stream Inside PyBrowser",
+                            u"Download in background",
+                            u"Cancel",
+                        ], u"%s (%s)" % (to_unicode(fname[:24], "utf-8"), to_unicode(_format_size(clen), "utf-8")))
+                        if pick == 0:
+                            try:
+                                sock.close()
+                            except Exception:
+                                pass
+                            sock = None
+                            self.play_stream_url(final_url, to_unicode(fname, "utf-8"))
+                            return
+                        elif pick == 1:
+                            self._adopt_download(sock, status, headers, rest, final_url)
+                            sock = None
+                        else:
+                            self.draw_page()
+                        return
                     if appuifw.query(u"Download %s (%s) in background?" % (
                         to_unicode(fname, "utf-8"), to_unicode(_format_size(clen), "utf-8")
                     ), "query"):

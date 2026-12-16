@@ -100,7 +100,8 @@ Tested on **Nokia 5233 (`RM-625`, Symbian S60v5)** and compatible with supported
    - **Scrolling:** Touch-drag on screen (S60v5), D-Pad Up/Down, Volume +/- keys, or tap right margin.
    - **Zoom:** Press `*` / `#` (or toolbar `Z-` / `Z+`).
    - **Fullscreen:** Press `0` (or `Options → Fullscreen: Toggle` / `FULL` button).
-   - **Videos & Audio:** Tapping media links lets you choose **Watch 3 min / 10 min / Full / Custom start**, **Play Audio Only (MP3)**, or **Download Raw File** (PC converts via `ffmpeg` on the fly for RealPlayer).
+   - **Videos & Audio:** Tapping media links lets you **Stream Inside PyBrowser** directly (with timeline seek, Play/Pause, `V-`/`V+` & side Volume keys, quality switch `240p`/`320p`/`USB`, and Fullscreen), download PC-converted `3 min / 10 min / Full / Custom start` `.mp4`/`.mp3`, or **Download Raw File**.
+   - **Play Downloaded Files:** Tap any finished card in **Downloads** or choose **Options → Download → Play Downloaded Media...** to play offline audio in PyBrowser or watch downloaded video in RealPlayer / streamed inside PyBrowser.
    - **Downloads:** Saved to `E:\Downloads\` (or `C:\Data\Downloads\`) with background multi-thread (`Range`) support, Pause/Resume, and live speed.
 
 ---

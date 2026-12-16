@@ -144,3 +144,14 @@ Nokia 5233 (PyBrowser)
 6. **SymbioLink Connection Constraint:**
    - Only **one** `symdb` session can use the phone at a time (`usb:` or `bt:`). Running any `symdb` shell/screencap/push command terminates an active `symdb reverse` tunnel.
    - Bluetooth RFCOMM (`bt:<PHONE_BT_MAC>/1`) works well for browsing but is noticeably slower than USB (`usb:/dev/ttyACM1`) for large downloads/videos.
+
+### In-App Streaming & Downloaded Media Player
+- **Stream Online Video:** Open any `.mp4`/video link and select **Stream Inside PyBrowser**, or use **Options → Download → Stream Video URL...**. The PC proxy (`symbian_proxy.py`) slices media via `ffmpeg` into `10s` `PYV1` segments (`/__nokia_stream_info`, `/__nokia_stream_seg` with background next-segment lookahead).
+- **Quality Presets:** Defaults to **Balanced 320p** (`320px @ 8fps`, `q=7`); tap top-left title or bottom-right preset button (or `#` / `Q`) to cycle **BT Saver 240p** (`240px @ 6fps`) and **USB Smooth 320p** (`320px @ 10fps`).
+- **Player Controls:**
+  - **Play / Pause:** Tap viewport or **PLAY/PAUSE** button (`Select` / `Space` / `5`).
+  - **Seek:** Tap anywhere on timeline bar, **<<10s** / **10s>>** buttons, or Left/Right arrow keys (`4`/`6`).
+  - **Volume (`0–100%`):** **V-** / **V+** buttons, hardware Volume Up/Down keys, or D-Pad Up/Down (`2`/`8`).
+  - **Fullscreen:** **FULL/NORM** button or `0`.
+  - **Close Player:** Top-right **X** button or softkey Back.
+- **Downloaded Media Playback:** Tap any completed file in **Downloads** or open **Options → Download → Play Downloaded Media...**. Downloaded audio plays offline inside PyBrowser; downloaded video offers **Play in RealPlayer (Offline)** or **Stream Inside PyBrowser (via PC)** (`POST /__nokia_stream_upload`).

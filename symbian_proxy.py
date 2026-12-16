@@ -9,10 +9,13 @@ Listens on 127.0.0.1:8081 (forwarded from phone 127.0.0.1:8080 via symdb reverse
 """
 
 import hashlib
+import json
 import os
 import re
+import shutil
 import socket
 import socketserver
+import struct
 import subprocess
 import tempfile
 import threading
@@ -44,8 +47,10 @@ LISTEN_HOST = os.environ.get("SYMBIAN_PROXY_HOST", "127.0.0.1")
 LISTEN_PORT = int(os.environ.get("SYMBIAN_PROXY_PORT", "8081"))
 WEBONE_HOST, WEBONE_PORT = _detect_webone_target()
 FFMPEG_TIMEOUT = 180
+STREAM_SEG_TIMEOUT = 45
 CACHE_TTL_S = 1800
 _CACHE_LOCK = threading.Lock()
+_STREAM_LOCKS = {}
 
 
 def _parse_time_arg(val):
@@ -89,15 +94,369 @@ def _cleanup_cache():
     tdir = tempfile.gettempdir()
     try:
         for fn in os.listdir(tdir):
-            if fn.startswith("symbian_cache_"):
+            if fn.startswith(("symbian_cache_", "symbian_stream_")):
                 fp = os.path.join(tdir, fn)
                 try:
                     if now - os.path.getmtime(fp) > CACHE_TTL_S:
-                        os.remove(fp)
+                        if os.path.isdir(fp):
+                            shutil.rmtree(fp, ignore_errors=True)
+                        else:
+                            os.remove(fp)
                 except Exception:
                     pass
     except Exception:
         pass
+
+
+def _send_http(conn, status_line, ctype, body_bytes, extra_headers=b""):
+    hdr = (
+        f"HTTP/1.0 {status_line}\r\n"
+        f"Content-Type: {ctype}\r\n"
+        f"Content-Length: {len(body_bytes)}\r\n"
+    ).encode("ascii") + extra_headers + b"Connection: close\r\n\r\n"
+    conn.sendall(hdr + body_bytes)
+
+
+def _stream_lock_for(key):
+    with _CACHE_LOCK:
+        lk = _STREAM_LOCKS.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _STREAM_LOCKS[key] = lk
+        return lk
+
+
+def _stream_dir(url_key):
+    digest = hashlib.md5(url_key.encode("utf-8", "replace")).hexdigest()[:16]
+    d = os.path.join(tempfile.gettempdir(), f"symbian_stream_{digest}")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _upload_dir():
+    d = os.path.join(tempfile.gettempdir(), "symbian_stream_uploads")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _resolve_stream_source(raw_url):
+    if raw_url.startswith("local://"):
+        tag = raw_url[8:].strip()
+        if not re.fullmatch(r"[0-9a-fA-F]{16,32}", tag):
+            return None
+        cand = os.path.join(_upload_dir(), f"{tag}.media")
+        return cand if os.path.isfile(cand) else None
+    if raw_url.startswith(("http://", "https://")):
+        return raw_url
+    return None
+
+
+def _jpeg_size(data):
+    i = 2
+    n = len(data)
+    if n < 4 or data[:2] != b"\xff\xd8":
+        return 0, 0
+    while i + 4 < n:
+        if data[i] != 0xFF:
+            break
+        while i < n and data[i] == 0xFF:
+            i += 1
+        if i >= n:
+            break
+        marker = data[i]
+        i += 1
+        if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+            continue
+        if i + 2 > n:
+            break
+        seg_len = struct.unpack_from(">H", data, i)[0]
+        if marker in (0xC0, 0xC1, 0xC2) and i + 7 <= n:
+            h, w = struct.unpack_from(">HH", data, i + 3)
+            return w, h
+        i += seg_len
+    return 0, 0
+
+
+def _probe_stream_meta(raw_url, seg_dur):
+    src = _resolve_stream_source(raw_url)
+    if not src:
+        return {"ok": False, "error": "Invalid media source"}
+    sdir = _stream_dir(raw_url)
+    meta_path = os.path.join(sdir, "meta.json")
+    lk = _stream_lock_for(f"meta:{raw_url}")
+    with lk:
+        if os.path.isfile(meta_path):
+            try:
+                os.utime(meta_path, None)
+                with open(meta_path, "r", encoding="utf-8") as fh:
+                    cached = json.load(fh)
+                cached["seg_dur"] = seg_dur
+                dur_ms = int(cached.get("duration_ms") or 0)
+                cached["total_segs"] = ((dur_ms + seg_dur * 1000 - 1) // (seg_dur * 1000)) if dur_ms > 0 else 0
+                return cached
+            except Exception:
+                pass
+        cmd = [
+            "ffprobe", "-v", "quiet", "-print_format", "json",
+            "-show_format", "-show_streams", src,
+        ]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, timeout=25)
+            info = json.loads((proc.stdout or b"{}").decode("utf-8", "replace"))
+        except Exception as exc:
+            info = {}
+            probe_err = str(exc)
+        else:
+            probe_err = ""
+
+        fmt_info = info.get("format") or {}
+        dur_s = 0.0
+        try:
+            dur_s = float(fmt_info.get("duration") or 0.0)
+        except (TypeError, ValueError):
+            dur_s = 0.0
+        vw = vh = 0
+        has_v = False
+        has_a = False
+        for st in info.get("streams") or []:
+            st_type = st.get("codec_type")
+            if st_type == "video" and not has_v:
+                has_v = True
+                vw = int(st.get("width") or 0)
+                vh = int(st.get("height") or 0)
+            elif st_type == "audio":
+                has_a = True
+            if dur_s <= 0.0:
+                try:
+                    dur_s = float(st.get("duration") or 0.0)
+                except (TypeError, ValueError):
+                    pass
+
+        dur_ms = max(0, int(dur_s * 1000))
+        total_segs = ((dur_ms + seg_dur * 1000 - 1) // (seg_dur * 1000)) if dur_ms > 0 else 0
+        meta = {
+            "ok": bool(info) or not probe_err,
+            "duration_ms": dur_ms,
+            "total_segs": total_segs,
+            "width": vw,
+            "height": vh,
+            "has_video": has_v,
+            "has_audio": has_a,
+            "seg_dur": seg_dur,
+        }
+        if probe_err:
+            meta["error"] = probe_err
+        try:
+            with open(meta_path, "w", encoding="utf-8") as fh:
+                json.dump(meta, fh)
+        except Exception:
+            pass
+        return meta
+
+
+def _build_stream_segment(raw_url, seg_idx, seg_dur, fps, width, jpeg_q):
+    src = _resolve_stream_source(raw_url)
+    if not src:
+        raise ValueError("Invalid media source")
+    sdir = _stream_dir(raw_url)
+    seg_name = f"seg_{seg_idx}_d{seg_dur}_f{fps}_w{width}_q{jpeg_q}.pyv"
+    seg_path = os.path.join(sdir, seg_name)
+    lk = _stream_lock_for(f"{raw_url}:{seg_name}")
+    with lk:
+        if os.path.isfile(seg_path):
+            os.utime(seg_path, None)
+            return seg_path
+        work_dir = tempfile.mkdtemp(prefix=f"work_{seg_idx}_", dir=sdir)
+        try:
+            start_s = seg_idx * seg_dur
+            frame_pat = os.path.join(work_dir, "f_%04d.jpg")
+            audio_out = os.path.join(work_dir, "audio.mp3")
+
+            def _run_seg_ffmpeg(fast_seek=True):
+                c = ["ffmpeg", "-y", "-nostdin", "-loglevel", "error"]
+                if not fast_seek:
+                    c.extend(["-seekable", "0"])
+                elif start_s > 0:
+                    c.extend(["-ss", str(start_s)])
+                c.extend(["-i", src])
+                if not fast_seek and start_s > 0:
+                    c.extend(["-ss", str(start_s)])
+                c.extend([
+                    "-t", str(seg_dur),
+                    "-map", "0:v:0?",
+                    "-vf", f"fps={fps},scale={width}:-2",
+                    "-q:v", str(jpeg_q),
+                    "-pix_fmt", "yuvj420p",
+                    frame_pat,
+                    "-map", "0:a:0?",
+                    "-t", str(seg_dur),
+                    "-vn", "-c:a", "libmp3lame", "-ar", "22050", "-ac", "1", "-b:a", "48k",
+                    audio_out,
+                ])
+                return subprocess.run(c, capture_output=True, timeout=STREAM_SEG_TIMEOUT)
+
+            def _collect_outputs():
+                out_frames = []
+                for fn in sorted(os.listdir(work_dir)):
+                    if fn.startswith("f_") and fn.endswith(".jpg"):
+                        with open(os.path.join(work_dir, fn), "rb") as fh:
+                            out_frames.append(fh.read())
+                out_audio = b""
+                if os.path.isfile(audio_out):
+                    with open(audio_out, "rb") as fh:
+                        out_audio = fh.read()
+                return out_frames, out_audio
+
+            proc = _run_seg_ffmpeg(fast_seek=True)
+            frames, audio_bytes = _collect_outputs()
+
+            if proc.returncode != 0 and not frames and not audio_bytes and src.startswith(("http://", "https://")):
+                for fn in os.listdir(work_dir):
+                    try:
+                        os.remove(os.path.join(work_dir, fn))
+                    except Exception:
+                        pass
+                proc = _run_seg_ffmpeg(fast_seek=False)
+                frames, audio_bytes = _collect_outputs()
+
+            if proc.returncode != 0 and not frames and not audio_bytes:
+                err = (proc.stderr or b"ffmpeg segment failed").decode("utf-8", "replace").strip()
+                raise RuntimeError(err or "ffmpeg segment failed")
+
+            fw, fh_dim = _jpeg_size(frames[0]) if frames else (0, 0)
+            seg_ms = 0
+            if audio_bytes:
+                try:
+                    pr = subprocess.run(
+                        ["ffprobe", "-v", "quiet", "-show_entries", "format=duration",
+                         "-of", "default=nw=1:nk=1", audio_out],
+                        capture_output=True, timeout=5,
+                    )
+                    adur = float((pr.stdout or b"0").decode().strip() or "0")
+                    seg_ms = max(seg_ms, int(adur * 1000))
+                except Exception:
+                    pass
+            if frames:
+                seg_ms = max(seg_ms, int(len(frames) * 1000.0 / max(1, fps)))
+
+            hdr = struct.pack(
+                "<4sHHHHII",
+                b"PYV1",
+                int(fps * 100),
+                fw,
+                fh_dim,
+                len(frames),
+                len(audio_bytes),
+                seg_ms,
+            )
+            tmp_seg = seg_path + ".tmp"
+            with open(tmp_seg, "wb") as out:
+                out.write(hdr)
+                if audio_bytes:
+                    out.write(audio_bytes)
+                for jb in frames:
+                    out.write(struct.pack("<I", len(jb)))
+                    out.write(jb)
+            os.replace(tmp_seg, seg_path)
+            return seg_path
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def _handle_stream_info(conn, req_target):
+    qpos = req_target.find("?")
+    qs = req_target[qpos + 1:] if qpos >= 0 else ""
+    params = urllib.parse.parse_qs(qs, keep_blank_values=True)
+    raw_url = (params.get("url") or [""])[0].strip()
+    try:
+        seg_dur = max(5, min(15, int((params.get("seg_dur") or ["10"])[0])))
+    except ValueError:
+        seg_dur = 10
+    _cleanup_cache()
+    meta = _probe_stream_meta(raw_url, seg_dur)
+    status = "200 OK" if meta.get("ok") else "400 Bad Request"
+    _send_http(conn, status, "application/json", json.dumps(meta).encode("utf-8"))
+
+
+def _handle_stream_seg(conn, req_target):
+    qpos = req_target.find("?")
+    qs = req_target[qpos + 1:] if qpos >= 0 else ""
+    params = urllib.parse.parse_qs(qs, keep_blank_values=True)
+    raw_url = (params.get("url") or [""])[0].strip()
+
+    def _int_param(name, default, lo, hi):
+        try:
+            return max(lo, min(hi, int((params.get(name) or [str(default)])[0])))
+        except ValueError:
+            return default
+
+    seg_idx = _int_param("seg", 0, 0, 50000)
+    seg_dur = _int_param("seg_dur", 10, 5, 15)
+    fps = _int_param("fps", 8, 4, 12)
+    width = _int_param("w", 320, 160, 360)
+    width = width - (width % 2)
+    jpeg_q = _int_param("q", 7, 4, 20)
+    prefetch = _int_param("prefetch", 1, 0, 1)
+
+    try:
+        seg_path = _build_stream_segment(raw_url, seg_idx, seg_dur, fps, width, jpeg_q)
+        with open(seg_path, "rb") as fh:
+            blob = fh.read()
+        _send_http(conn, "200 OK", "application/octet-stream", blob)
+
+        if prefetch and len(blob) > 20:
+            def _bg_next():
+                try:
+                    _build_stream_segment(raw_url, seg_idx + 1, seg_dur, fps, width, jpeg_q)
+                except Exception:
+                    pass
+            threading.Thread(target=_bg_next, daemon=True).start()
+    except Exception as exc:
+        _send_http(conn, "502 Bad Gateway", "text/plain", str(exc).encode("utf-8", "replace"))
+
+
+def _handle_stream_upload(conn, head_raw, rest):
+    m = re.search(rb"^Content-Length:\s*(\d+)", head_raw, re.IGNORECASE | re.MULTILINE)
+    if not m:
+        _send_http(conn, "411 Length Required", "application/json", b'{"ok":false,"error":"Missing Content-Length"}')
+        return
+    clen = int(m.group(1))
+    if clen <= 0 or clen > 268435456:
+        _send_http(conn, "413 Payload Too Large", "application/json", b'{"ok":false,"error":"Invalid upload size"}')
+        return
+
+    hasher = hashlib.md5()
+    tmp_path = os.path.join(_upload_dir(), f"up_{threading.get_ident()}_{int(time.time() * 1000)}.tmp")
+    written = 0
+    try:
+        with open(tmp_path, "wb") as out:
+            if rest:
+                chunk = rest[:clen]
+                out.write(chunk)
+                hasher.update(chunk)
+                written += len(chunk)
+            while written < clen:
+                blk = conn.recv(min(32768, clen - written))
+                if not blk:
+                    break
+                out.write(blk)
+                hasher.update(blk)
+                written += len(blk)
+        if written < clen:
+            raise EOFError(f"Short upload: {written}/{clen}")
+        digest = hasher.hexdigest()[:16]
+        final_path = os.path.join(_upload_dir(), f"{digest}.media")
+        os.replace(tmp_path, final_path)
+        payload = json.dumps({"ok": True, "url": f"local://{digest}", "size": written}).encode("utf-8")
+        _send_http(conn, "200 OK", "application/json", payload)
+    except Exception as exc:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except Exception:
+            pass
+        payload = json.dumps({"ok": False, "error": str(exc)}).encode("utf-8", "replace")
+        _send_http(conn, "500 Internal Server Error", "application/json", payload)
 
 
 def _parse_range_header(head_raw):
@@ -264,9 +623,20 @@ class ProxyHandler(socketserver.BaseRequestHandler):
             return
         first_line = head_raw.split(b"\r\n", 1)[0].split(b"\n", 1)[0].decode("latin-1", "replace")
         parts = first_line.split(" ", 2)
-        if len(parts) >= 2 and "/__nokia_media" in parts[1]:
-            _handle_nokia_media(conn, parts[1], head_raw)
-            return
+        if len(parts) >= 2:
+            tgt = parts[1]
+            if "/__nokia_stream_info" in tgt:
+                _handle_stream_info(conn, tgt)
+                return
+            if "/__nokia_stream_seg" in tgt:
+                _handle_stream_seg(conn, tgt)
+                return
+            if "/__nokia_stream_upload" in tgt:
+                _handle_stream_upload(conn, head_raw, rest)
+                return
+            if "/__nokia_media" in tgt:
+                _handle_nokia_media(conn, tgt, head_raw)
+                return
 
         upstream = socket.create_connection((WEBONE_HOST, WEBONE_PORT), timeout=20)
         stop_evt = threading.Event()

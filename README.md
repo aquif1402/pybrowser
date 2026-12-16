@@ -17,6 +17,7 @@ Nokia 5233 (PyBrowser on PyS60 2.0.0 / 1.4.5)
           └─ Bluetooth RFCOMM (bt:<MAC>/1)
        │
        ▼  symbian_proxy.py (PC 127.0.0.1:8081)
+          ├─ /__nokia_stream_* -> PYV1 segmented video/audio stream & local upload transcode
           ├─ /__nokia_media?... -> ffmpeg transcode (320px MPEG-4 SP + AAC / MP3) + 206 Range cache
           └─ HTTP/HTTPS proxy   -> WebOne (127.0.0.1:8080 or /etc/webone.conf, TLS 1.2/1.3 & HTTP/2 -> HTTP/1.0)
 ```
@@ -31,8 +32,11 @@ Nokia 5233 (PyBrowser on PyS60 2.0.0 / 1.4.5)
 - **Non-Blocking Multithreaded Download Manager:**
   - Configurable concurrent downloads (`Max parallel DLs`) and per-file HTTP `Range` splits (`DL threads`: `1–8`, default `2`).
   - Per-segment temp files (`.p0`, `.p1`, ...) merged sequentially on finish (avoids Symbian FAT32 seek stalls), with **Pause**, **Resume (`206`)**, **Cancel**, speed readout, and automatic single-stream fallback when a server ignores `Range`.
-- **Media Streaming & Transcoding (`symbian_proxy.py` + `ffmpeg`):**
-  - Video/audio links offer `Watch 3 min`, `Watch 10 min`, `Watch Full Video`, `Custom start MM:SS`, `Play Audio Only (MP3)`, or `Download Raw File`, converted on PC to Nokia 5233-playable `.mp4` / `.mp3` with `+faststart`.
+- **In-App Streaming & Offline Media Player (`pybrowser.py` + `symbian_proxy.py`):**
+  - Video links (including direct `.mp4`, `.3gp`, `.mkv`, `.webm`, `.flv`, or `/watch?v=` links) default to **Stream Inside PyBrowser**, using PC `PYV1` 10-second segments (synchronized JPEG video frames + 48 kbps mono MP3 via `audio.Sound`) with lookahead prefetching (`Balanced 320p@8fps` default, switchable to `BT Saver 240p` or `USB Smooth 320p`).
+  - Full in-player controls: Play/Pause, timeline scrub bar, `-10s`/`+10s` seek, live volume (`V-` / `V+`, side Volume keys, D-Pad Up/Down, `0–100%`), `FULL` (`0`), and quality switcher (`#`).
+  - **Downloaded Media Playback:** Tap `Done` items in **Downloads** or open **Options → Download → Play Downloaded Media...** (`E:\Downloads`, `E:\Videos`, etc.) to play downloaded audio offline inside PyBrowser or play/stream downloaded video offline via RealPlayer or inside PyBrowser via PC upload (`/__nokia_stream_upload`).
+  - Also still supports downloading transcoded `.mp4`/`.mp3` files (`Watch 3 min / 10 min / Full / Custom start MM:SS / Play Audio Only`).
 
 ---
 
