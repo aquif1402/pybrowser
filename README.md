@@ -76,3 +76,16 @@ pybrowser-gui             # or ./pybrowser_gui.py (GTK 3 PC GUI)
 pybrowser-tether          # or ./reverse_tether.sh (CLI)
 ```
 Plug USB in **PC Suite** mode (or start **SymbioLink** on phone) and open **PyBrowser** directly from the phone menu!
+
+---
+
+## Support PyBrowser
+
+If PyBrowser is useful to you, you can support its continued development with a voluntary donation:
+
+[![Donate with PayPal](https://img.shields.io/badge/Donate-PayPal-00457C?logo=paypal&logoColor=white)](https://paypal.me/AQUIFKHAN)
+
+**PayPal:** https://paypal.me/AQUIFKHAN  
+**Contact:** aquif1990@gmail.com
+
+Thank you for supporting development and preservation of software for classic Symbian devices!
