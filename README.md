@@ -2,6 +2,9 @@
 
 A standalone **Python for S60 (PyS60)** web browser, background download manager, and PC reverse-tether proxy stack built and tested on a **Nokia 5233 (`RM-625`, Symbian S60v5)** with **Ubuntu Linux**.
 
+> [!WARNING]
+> **BETA / EXPERIMENTAL PROJECT:** PyBrowser is a beta project and is provided as-is. Features may be incomplete, unstable, or device-dependent. Further development is not guaranteed; the project may or may not receive future updates. Use it at your own risk and make backups of important phone data.
+
 Works over **USB (`PC Suite`)** or **Bluetooth RFCOMM** even **without a SIM card**, **without Wi-Fi**, and in **Symbian Offline mode** by connecting directly to `127.0.0.1:8080` over a **SymbioLink** reverse TCP tunnel.
 
 ---
